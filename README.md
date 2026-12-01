@@ -164,16 +164,13 @@ Each comment post raises the document revision without changing its text. After 
 
 ### Supported content
 
-The supported round-trip surface is headings, paragraphs, inline emphasis,
-links, lists, tables, and source blocks. Google Docs inline images are
-pullable but intentionally not editable. A standalone pulled image is rendered
-as an explicit remote placeholder such as:
+The supported round-trip surface is headings, paragraphs, inline emphasis, links, lists, tables, and source blocks. Google Docs inline images are pulled as placeholders. A push can delete, copy and upload images, see [Usage](#usage). A standalone pulled image is rendered as an explicit remote placeholder such as:
 
 ```org
 #+gdocs_inline_object: image kix.example 468x102 content-id=s-blob-v1-IMAGE-example
 ```
 
-The placeholder is metadata, not prose and not an Org image link. Its entity ID, object kind, content ID, and dimensions form its stable identity. Do not edit, remove, move, or recreate it and then push: a full-replacement push is refused rather than silently deleting the remote image. A safe incremental edit may proceed only when the remote image is matched to its unchanged local placeholder and the edit range is proven not to touch it. A push can delete and copy images, see [Usage](#usage); a fallback full replacement in a single-tab document refuses any image change.
+The placeholder is metadata, not prose and not an Org image link. Its entity ID, object kind, content ID, and dimensions form its stable identity. Do not edit, remove, move, or recreate it and then push: a full-replacement push is refused rather than silently deleting the remote image. A safe incremental edit may proceed only when the remote image is matched to its unchanged local placeholder and the edit range is proven not to touch it. A push can delete, copy and upload images, see [Usage](#usage); a fallback full replacement in a single-tab document refuses any image change.
 
 Smart chips follow the same policy with `date`/`person`/`file`/`dropdown`/`placeholder` object  
 kinds. They render as Org chip links such as  
@@ -359,8 +356,28 @@ Chips and images can be added, changed and deleted:
 - A file chip is written `[[gdocs-chip:file:URL][Title]]`. Its file type comes from a chip of the same file in the document, or from the URL for Google Docs, Sheets and Slides. Changing a file chip's title or URL replaces the chip.
 - To choose another option of a dropdown chip, write the option's name as its description, without brackets: `[[gdocs-chip:dropdown:kix.example][Completed]]`. Case does not matter. The chip is updated in place, as Google Docs does it. A name that is not an option is refused, and the refusal lists the options. A new dropdown copies an existing dropdown's link, with any option of that dropdown.
 - To fill a placeholder chip, replace its link with a person or date chip link. A new placeholder is written `[[gdocs-chip:placeholder:new][Person]]` or `[[gdocs-chip:placeholder:new][Date]]`.
-- A new image must reuse an image already in the document: copy its `#+gdocs_inline_object:` line. Uploading an image is not supported.
+- A new image can copy an image already in the document: copy its `#+gdocs_inline_object:` line.
 - A deleted chip or image is deleted from the document, not only from the text.
+
+To insert an image from a PNG or JPEG file, write an Org link to the file without a description, alone on its line:
+
+```org
+#+attr_gdocs: :width 300
+[[file:charts/latency.png]]
+```
+
+- A relative path starts from the buffer's directory, `default-directory`.
+- `#+attr_gdocs: :width N` on the line above the link is optional. It sets the width in points, and the height keeps the image's proportions. Without it, the image has its natural size, one pixel being 0.75 point, scaled down to the width between the page margins.
+- To replace an image, put the link in place of its `#+gdocs_inline_object:` line. The push deletes the old image and inserts the new one at that place.
+- The push uploads each linked file once, as the Docs editor does, then inserts the images in place. After the push, each link shows as the image's `#+gdocs_inline_object:` line.
+
+Before anything is sent, the push refuses an image link that it cannot upload or that would reach the document as a link to a local file:
+
+- a file that is missing, is not PNG or JPEG, or is larger than Google Docs takes: 50 MB, 25 megapixels, and fewer than 32767 pixels a side
+- an image link that shares its line with text, or is in a list, table, heading or block
+- `#+attr_gdocs` with anything but a positive `:width`, or above anything but an image link
+
+To push a link to an image file instead, give the link a description: `[[file:chart.png][Chart]]`. Before any upload, the push plans its changes with stand-in images, so a push that is refused for another reason uploads nothing.
 
 After a push that adds chips or images, the buffer is pulled again so that it shows their new identifiers. Deleting all of the text a comment is anchored to is allowed, but Google keeps the comment without an anchor, and the push logs a warning.
 
@@ -483,6 +500,6 @@ used for reads but do not support `/save`; there is no hardened credential story
 yet.
 - **Format fidelity is best-effort.** Headings, paragraphs, inline emphasis, lists, tables, and code blocks round-trip.
 - **Disclosed fallbacks, not silent loss.** Blocks the remote model cannot represent (quote/verse/center/example/special blocks, footnote definitions, horizontal rules, fixed-width lines) keep their text as ordinary content with a disclosed fallback instead of disappearing. Inline leaves (timestamps, entities, LaTeX fragments, footnote references, macros) are literalized in prose. Source-block language, the partial checkbox state `[-]`, and rich Google-only formatting such as font sizes have no faithful round trip.
-- **Inline images are placeholders.** Image bytes are never downloaded or uploaded. A push can delete an image or copy one already in the document.
+- **Inline images are placeholders.** Image bytes are never downloaded. A push can delete an image, copy one already in the document, or upload a PNG or JPEG file that the buffer links to, see [Usage](#usage). Other formats, such as GIF, SVG or WebP, are refused. An upload uses the browser-session cookies, like `/save`. `gdocs-publish-file` does not upload images: it publishes an image link as a link, and discloses that fallback.
 - **Comments**: a push sends new replies and resolves or reopens threads. It cannot start a new thread, edit or delete a comment, or post as anyone but you. Suggestions and column layouts remain out of scope.
 - **Rate limiting.** Google's `/save` endpoint rejects malformed or excessively bursty requests; the mode persists a session SID to look like a single stable client.  The endpoint reads that SID as a signed 64-bit integer and permanently refuses one with the top bit set (HTTP 550 / err 13), so the mode only generates SIDs below 2^63 and replaces an out-of-range SID it finds in `gdocs-session-file`.

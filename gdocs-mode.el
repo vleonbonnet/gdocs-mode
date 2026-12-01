@@ -1438,10 +1438,12 @@ Title and Subtitle keywords, see `gdocs--single-tab-state'."
        (car (gdocs--render-tab-tree tabs (plist-get state :revision) doc-id))
        tabs))))
 
-(defun gdocs--tab-push-plan (doc-id state local-body)
+(defun gdocs--tab-push-plan (doc-id state local-body &optional uploads)
   "Plan one changed tab from LOCAL-BODY against freshly fetched STATE.
 Return nil for an exact no-op.  A multi-tab push saves one changed tab;
-see `gdocs--tab-change-plan' for how its changes are written."
+see `gdocs--tab-change-plan' for how its changes are written.  UPLOADS
+are the images this push uploaded, which new images of LOCAL-BODY may
+show, see `gdocs--body-with-images'."
   (let* ((tabs (plist-get state :tabs))
          (parts (if (gdocs--single-tab-p state)
                     (list (cons "t.0" local-body))
@@ -1454,7 +1456,7 @@ see `gdocs--tab-change-plan' for how its changes are written."
         (unless (gdocs--org-bodies-equivalent-p local remote)
           (push (list :tab-id (car part)
                       :state (plist-put (gdocs--state-for-tab state (car part))
-                                        :doc-entities (gdocs--doc-entities state))
+                                        :doc-entities (gdocs--doc-entities state uploads))
                       :local local :remote remote)
                 changes))))
     (when (length> changes 1)
@@ -1556,7 +1558,7 @@ anchor, so it is reported as a warning."
   "Maximum /save attempts for one tab edit, counting throttled retries.")
 
 (defun gdocs--tab-push-async (doc-id buf local-rev local-body state owner
-                                     &optional fallback)
+                                     &optional fallback uploads planned-body)
   "Save one changed tab of DOC-ID from LOCAL-BODY against fresh STATE.
 Each attempt is planned from the current remote state.  After every
 response, success or failure, the document is refetched and classified:
@@ -1566,7 +1568,10 @@ OWNER is the sync mutex token and is released exactly once.  A
 single-tab document is pushed as its tab `t.0', see
 `gdocs--single-tab-state'.  When the first plan is refused and FALLBACK
 is non-nil, FALLBACK is called with the reason instead, and it owns the
-push from then on."
+push from then on.  When the push uploaded images, UPLOADS lists them
+and PLANNED-BODY is LOCAL-BODY with its image links written as those
+images, see `gdocs--push-with-images': it is what is planned, while
+LOCAL-BODY is what BUF must still hold."
   (let ((done nil))
     (cl-labels
         ((finish (err &optional noop)
@@ -1583,7 +1588,8 @@ push from then on."
          (attempt (current n)
            (condition-case sig
                (let ((change (condition-case refusal
-                                 (gdocs--tab-push-plan doc-id current local-body)
+                                 (gdocs--tab-push-plan doc-id current
+                                                       (or planned-body local-body) uploads)
                                (user-error
                                 (if (and fallback (= n 1))
                                     (progn (setq done t)
@@ -6112,12 +6118,23 @@ own indentation, less the block's own indentation."
     (and (integerp begin) (line-number-at-pos begin))))
 
 (defun gdocs--org-element-last-line-number (el)
-  "Return the last source line occupied by ORG-ELEMENT EL, or nil."
-  (let ((begin (and el (org-element-property :begin el)))
-        ;; Paragraph/list elements include their following blank lines in
-        ;; :end.  :contents-end stops before that post-blank region.
-        (end (and el (or (org-element-property :contents-end el)
-                         (org-element-property :end el)))))
+  "Return the last source line occupied by ORG-ELEMENT EL, or nil.
+The blank lines after EL are not part of it, so they stay empty
+paragraphs, see `gdocs--org-with-meaningful-blanks'."
+  (let* ((begin (and el (org-element-property :begin el)))
+         ;; Paragraph/list elements include their following blank lines in
+         ;; :end.  :contents-end stops before that post-blank region.
+         (end (and el (or (org-element-property :contents-end el)
+                          ;; An element without contents, such as a keyword,
+                          ;; ends where its blank lines start.
+                          (let ((end (org-element-property :end el)))
+                            (if (and (integerp begin) (integerp end)
+                                     (> (or (org-element-property :post-blank el) 0) 0))
+                                (save-excursion
+                                  (goto-char end)
+                                  (skip-chars-backward " \t\n" begin)
+                                  (min end (1+ (point))))
+                              end))))))
     (when (and (integerp begin) (integerp end))
       ;; Element :end is conventionally one past its final character.  Step
       ;; back so a trailing newline is attributed to the element rather than
@@ -6292,9 +6309,16 @@ is intentionally excluded.  Nothing silently disappears."
       (cddr el)))
     ('paragraph
      (let ((runs (gdocs--paragraph-content-runs el)))
-       (let ((para (if runs
-                       (list :kind :para :runs runs)
-                     (list :kind :blank :runs nil))))
+       (let ((para (cond ((null runs) (list :kind :blank :runs nil))
+                         ;; A push uploads the image, see
+                         ;; `gdocs--local-image-links'; a publication cannot.
+                         ((seq-some (lambda (node)
+                                      (and (gdocs--image-link-p node)
+                                           (gdocs--image-link-alone-p node)))
+                                    (org-element-contents el))
+                          (list :kind :para :runs runs
+                                :lossy-fallback "an image link is published as a link; only gdocs-push-remotely uploads images"))
+                         (t (list :kind :para :runs runs)))))
          (list (if source-spans
                    (gdocs--org-annotate-paragraph
                     para (gdocs--org-element-line-number el)
@@ -8699,7 +8723,8 @@ defines.  ENTITIES is the document's entity table, see
 gives it, or another person chip in the document with the same name.  A
 file chip takes its file type from a chip of the same file in the
 document, or from its URL, see `gdocs--file-chip-mime-type'.  An image
-must reuse an image already uploaded to the document."
+copies an image already in the document, or is one the push uploaded,
+see `gdocs--uploaded-image-epm'."
   (let* ((kind (plist-get identity :object-kind))
          (local-id (plist-get identity :entity-id))
          (previous (gethash local-id (plist-get entities :by-id)))
@@ -8727,16 +8752,22 @@ must reuse an image already uploaded to the document."
                 (and previous (equal (alist-get 'et previous) "date")
                      (alist-get 'epm previous)))))
             (:image
-             (let ((source (gethash (plist-get identity :content-id)
-                                    (plist-get entities :images))))
-               (unless source
-                 (user-error "gdocs: Push refused: a new image must reuse one already in the document; uploading images is not supported"))
-               (let ((copy (gdocs--empty-op-values (copy-tree (alist-get 'epm source)))))
-                 (setf (alist-get 'i_wth (alist-get 'ee_eo copy))
-                       (float (plist-get identity :width)))
-                 (setf (alist-get 'i_ht (alist-get 'ee_eo copy))
-                       (float (plist-get identity :height)))
-                 copy)))
+             (let* ((content-id (plist-get identity :content-id))
+                    (source (gethash content-id (plist-get entities :images))))
+               (cond
+                (source
+                 (let ((copy (gdocs--empty-op-values (copy-tree (alist-get 'epm source)))))
+                   (setf (alist-get 'i_wth (alist-get 'ee_eo copy))
+                         (float (plist-get identity :width)))
+                   (setf (alist-get 'i_ht (alist-get 'ee_eo copy))
+                         (float (plist-get identity :height)))
+                   copy))
+                ((gethash content-id (plist-get entities :uploads))
+                 (gdocs--uploaded-image-epm content-id (plist-get identity :width)
+                                            (plist-get identity :height)))
+                (t
+                 (user-error "gdocs: Push refused: the new image %s is not in the document; copy the #+gdocs_inline_object: line of an image in it, or link a PNG or JPEG file on a line of its own: [[file:chart.png]]"
+                             content-id)))))
             (:chip-dropdown
              (let* ((definition (gdocs--dropdown-definition local-id entities))
                     (option (gdocs--dropdown-option definition (plist-get identity :chip-value))))
@@ -8771,6 +8802,15 @@ must reuse an image already uploaded to the document."
           `((ty . "ae")
             (et . ,(or (car (rassq kind gdocs--chip-entity-types)) "inline"))
             (id . ,id) (epm . ,epm)))))
+
+(defun gdocs--uploaded-image-epm (content-id width height)
+  "Return the entity properties of a new image of uploaded CONTENT-ID.
+WIDTH and HEIGHT are its size in points.  These are the properties the
+Docs editor writes for an image it uploaded; Google fills in the
+others, such as its crop and border, with their defaults."
+  `((ee_eo (eo_type . 0) (eo_ml . 9) (eo_mr . 9) (eo_mt . 9) (eo_mb . 9)
+           (i_cid . ,content-id) (i_src . "")
+           (i_wth . ,(float width)) (i_ht . ,(float height)))))
 
 (defun gdocs--dropdown-definition (id entities)
   "Return the `dropdown-definition' operation that ID names or uses.
@@ -8819,19 +8859,24 @@ URL the chip has no type, as Google writes for a calendar event."
         ((string-match-p "\\`https://docs\\.google\\.com/presentation/" url)
          "application/vnd.google-apps.punch")))
 
-(defun gdocs--doc-entities (state)
+(defun gdocs--doc-entities (state &optional uploads)
   "Return the entity table of the whole document in STATE.
 It is a plist of hash tables: `:by-id' maps an entity id to its `ae'
 operation, `:emails' a person chip's name to its email, `:images' an
 uploaded image's content id to its `ae' operation, `:files' a file
 chip's URL to its entity properties, `:placeholders' a placeholder
-chip's label to its type, and `:taken' holds every id in use."
+chip's label to its type, and `:taken' holds every id in use.
+`:uploads' maps the content id of each image this push uploaded to its
+upload; UPLOADS lists them, see `gdocs--upload-images-async'."
   (let ((by-id (make-hash-table :test #'equal))
         (emails (make-hash-table :test #'equal))
         (images (make-hash-table :test #'equal))
         (files (make-hash-table :test #'equal))
         (placeholders (make-hash-table :test #'equal))
-        (taken (make-hash-table :test #'equal)))
+        (taken (make-hash-table :test #'equal))
+        (uploaded (make-hash-table :test #'equal)))
+    (dolist (upload uploads)
+      (puthash (plist-get (cdr upload) :content-id) (cdr upload) uploaded))
     (dolist (tab (or (plist-get state :tabs) (list state)))
       (dolist (op (or (plist-get tab :ops) (plist-get tab :ot-ops)))
         (when (and (equal (alist-get 'ty op) "ae") (stringp (alist-get 'id op)))
@@ -8850,7 +8895,7 @@ chip's label to its type, and `:taken' holds every id in use."
                                (puthash (alist-get 'phe_dt epm) (alist-get 'phe_pt epm)
                                         placeholders))))))))
     (list :by-id by-id :emails emails :images images :files files
-          :placeholders placeholders :taken taken)))
+          :placeholders placeholders :taken taken :uploads uploaded)))
 
 (defun gdocs--created-cells (cells entities)
   "Return CELLS with each object cell turned into a new entity.
@@ -11277,29 +11322,56 @@ paragraphs, not synchronization metadata."
 ;;; for offline tests; the async siblings reuse the same parsers.
 ;;; -------------------------------------------------------------------------
 
-(defun gdocs--curl-async (url method headers body callback)
+(defun gdocs--curl-response-headers (file)
+  "Return the headers of the final response that curl dumped into FILE.
+The result is an alist of lowercase header names and their values.  An
+interim response, such as `100 Continue', precedes the final one in
+FILE and is skipped."
+  (with-temp-buffer
+    (let ((coding-system-for-read 'utf-8))
+      (insert-file-contents file))
+    (let* ((blocks (seq-remove #'string-blank-p
+                               (split-string (buffer-string) "\r?\n\r?\n")))
+           (lines (cdr (split-string (or (car (last blocks)) "") "\r?\n" t))))
+      (seq-keep (lambda (line)
+                  (when (string-match "\\`\\([^:[:space:]]+\\):[ \t]*\\(.*?\\)[ \t]*\\'" line)
+                    (cons (downcase (match-string 1 line)) (match-string 2 line))))
+                lines))))
+
+(defun gdocs--curl-async (url method headers body callback
+                              &optional body-file response-headers)
   "Run a curl request asynchronously.
 CALLBACK is called as (funcall CALLBACK RESP HTTP-CODE ERR).
 RESP is the response body (utf-8 string) or nil. HTTP-CODE is the integer
 status code parsed from `-w %{http_code}', or nil. ERR is a short
 human-readable string on curl-side failure, otherwise nil. Caller decides
-how to interpret HTTP-CODE (e.g. 550 is a /save throttle, not a hard error)."
+how to interpret HTTP-CODE (e.g. 550 is a /save throttle, not a hard error).
+
+BODY is text sent as UTF-8.  BODY-FILE, when non-nil, names a file whose
+bytes are sent unchanged instead; it is never deleted.  When
+RESPONSE-HEADERS is non-nil, CALLBACK gets a fourth argument, the
+response headers, see `gdocs--curl-response-headers'."
+  (when (and body body-file)
+    (error "gdocs--curl-async takes BODY or BODY-FILE, not both"))
   (let ((timeout-args (gdocs--curl-timeout-args))
-        body-file resp-file stdout-buf process args finished)
+        body-temp resp-file header-file stdout-buf process args finished)
     (cl-labels
         ((cleanup ()
            (when (and (processp process) (process-live-p process))
              (ignore-errors (delete-process process)))
-           (when body-file (ignore-errors (delete-file body-file)))
+           (when body-temp (ignore-errors (delete-file body-temp)))
            (when resp-file (ignore-errors (delete-file resp-file)))
+           (when header-file (ignore-errors (delete-file header-file)))
            (when (buffer-live-p stdout-buf)
              (ignore-errors (kill-buffer stdout-buf))))
-         (deliver (response http-code err)
+         (deliver (response http-code err &optional response-header-alist)
            (unless finished
              (setq finished t)
              (cleanup)
              (condition-case callback-sig
-                 (funcall callback response http-code err)
+                 (if response-headers
+                     (funcall callback response http-code err response-header-alist)
+                   (funcall callback response http-code err))
                (error
                 (gdocs-log 'error "async callback failed: %s"
                            (error-message-string callback-sig)))))))
@@ -11308,10 +11380,12 @@ how to interpret HTTP-CODE (e.g. 550 is a /save throttle, not a hard error)."
             (unwind-protect
                 (progn
                   (when body
-                    (setq body-file
+                    (setq body-temp
                           (make-temp-file "gdocs-req-" nil ".bin")))
-                  (setq resp-file (make-temp-file "gdocs-resp-" nil ".bin")
-                        stdout-buf
+                  (setq resp-file (make-temp-file "gdocs-resp-" nil ".bin"))
+                  (when response-headers
+                    (setq header-file (make-temp-file "gdocs-headers-" nil ".txt")))
+                  (setq stdout-buf
                         (generate-new-buffer " *gdocs-curl-out*")
                         args
                         (append
@@ -11320,8 +11394,13 @@ how to interpret HTTP-CODE (e.g. 550 is a /save throttle, not a hard error)."
                          (list "-X" method
                                "-o" resp-file
                                "-w" "%{http_code}")
-                         (when body
-                           (list "--data-binary" (concat "@" body-file)))
+                         (when header-file
+                           (list "-D" header-file))
+                         (cond (body
+                                (list "--data-binary" (concat "@" body-temp)))
+                               (body-file
+                                (list "--data-binary"
+                                      (concat "@" (expand-file-name body-file)))))
                          (mapcan
                           (lambda (h)
                             (list "-H" (format "%s: %s" (car h) (cdr h))))
@@ -11329,7 +11408,7 @@ how to interpret HTTP-CODE (e.g. 550 is a /save throttle, not a hard error)."
                          (list url)))
                   (when body
                     (let ((coding-system-for-write 'utf-8))
-                      (with-temp-file body-file (insert body))))
+                      (with-temp-file body-temp (insert body))))
                   (setq process
                         (make-process
                          :name "gdocs-curl"
@@ -11341,7 +11420,7 @@ how to interpret HTTP-CODE (e.g. 550 is a /save throttle, not a hard error)."
                            (when (memq (process-status proc) '(exit signal))
                              (condition-case response-sig
                                  (let ((exit-code (process-exit-status proc))
-                                       http-code response err)
+                                       http-code response err header-alist)
                                    (if (not (zerop exit-code))
                                        (setq err
                                              (gdocs--curl-exit-error exit-code))
@@ -11358,8 +11437,11 @@ how to interpret HTTP-CODE (e.g. 550 is a /save throttle, not a hard error)."
                                        (with-temp-buffer
                                          (let ((coding-system-for-read 'utf-8))
                                            (insert-file-contents resp-file))
-                                         (setq response (buffer-string)))))
-                                   (deliver response http-code err))
+                                         (setq response (buffer-string))))
+                                     (when (and header-file (file-exists-p header-file))
+                                       (setq header-alist
+                                             (gdocs--curl-response-headers header-file))))
+                                   (deliver response http-code err header-alist))
                                (error
                                 (deliver nil nil
                                          (error-message-string
@@ -11464,6 +11546,524 @@ best-effort and proceeds without it."
                     (parsed (json-read-from-string stripped)))
                (funcall callback parsed nil))
            (error (funcall callback nil (error-message-string sig))))))))))
+
+;;; -------------------------------------------------------------------------
+;;; Image uploads
+;;;
+;;; An Org link to a PNG or JPEG file, alone on its line, is a new image:
+;;; `[[file:chart.png]]'.  A push uploads the file as the Docs editor does,
+;;; with Google's resumable upload protocol, then inserts an image with
+;;; the content id Google returns:
+;;;
+;;; - POST /upload/document/resumable?token=…&ouid=…&includes_info_params=true
+;;;   with `X-Goog-Upload-Protocol: resumable' and `X-Goog-Upload-Command:
+;;;   start'.  The JSON body names the file, its size, the media type
+;;;   `photo', its MIME type and the document, `containingCosmoId'.  The
+;;;   response header `X-Goog-Upload-URL' names the upload session.
+;;; - PUT the file's bytes to that URL with `X-Goog-Upload-Command:
+;;;   upload, finalize'.  The JSON response's completion info holds the
+;;;   image's content id and its size in pixels.
+;;;
+;;; The push then writes each link as the placeholder of a new image, see
+;;; `gdocs--body-with-images', and its in-place plan creates the image
+;;; entity, see `gdocs--entity-creation'.
+;;; -------------------------------------------------------------------------
+
+(defconst gdocs--image-upload-url
+  "https://docs.google.com/upload/document/resumable"
+  "Endpoint that uploads an image into a document.
+The edit page names it `scotty_upload_url'.")
+
+(defconst gdocs--image-max-bytes 52428800
+  "Largest image file Google Docs takes, in bytes; `docs-mib' on the edit page.")
+
+(defconst gdocs--image-max-pixels 25000000
+  "Most pixels an image may have in Google Docs; `docs-mip' on the edit page.")
+
+(defconst gdocs--image-max-side 32767
+  "Image width and height must be fewer pixels than this; `docs-msid'.")
+
+(defconst gdocs--points-per-pixel 0.75
+  "Points in one image pixel: Google Docs shows a pixel as 1/96 inch.")
+
+(defconst gdocs--image-file-regexp
+  "\\.\\(?:png\\|jpe?g\\|gif\\|svg\\|webp\\|bmp\\|tiff?\\|heic\\|avif\\)\\'"
+  "File names that Org shows as an image when linked without description.")
+
+(defconst gdocs--jpeg-frame-markers
+  '(#xc0 #xc1 #xc2 #xc3 #xc5 #xc6 #xc7 #xc9 #xca #xcb #xcd #xce #xcf)
+  "Markers of the JPEG start-of-frame segments, which hold the image size.")
+
+(defun gdocs--file-bytes (file start length)
+  "Return up to LENGTH bytes of FILE from byte START, as a unibyte string."
+  (with-temp-buffer
+    (set-buffer-multibyte nil)
+    (insert-file-contents-literally file nil start (+ start length))
+    (buffer-string)))
+
+(defun gdocs--bytes-number (bytes start count)
+  "Return the big-endian number in COUNT bytes of BYTES from START."
+  (let ((value 0))
+    (dotimes (k count)
+      (setq value (+ (* value 256) (aref bytes (+ start k)))))
+    value))
+
+(defun gdocs--jpeg-size (file bytes)
+  "Return (WIDTH . HEIGHT) in pixels of JPEG FILE, BYTES long, or nil.
+The size is read from the first start-of-frame segment, which comes
+before the image data."
+  (let ((position 2) size)
+    (while (and position (null size) (< (+ position 3) bytes))
+      (let* ((head (gdocs--file-bytes file position 9))
+             (marker (and (length> head 1) (= (aref head 0) #xff) (aref head 1))))
+        (cond
+         ((null marker) (setq position nil))
+         ((= marker #xff) (cl-incf position))
+         ((or (= marker #x01) (<= #xd0 marker #xd7)) (cl-incf position 2))
+         ((or (memq marker '(#xd8 #xd9 #xda)) (length< head 4)) (setq position nil))
+         ((and (memq marker gdocs--jpeg-frame-markers) (length= head 9))
+          (setq size (cons (gdocs--bytes-number head 7 2)
+                           (gdocs--bytes-number head 5 2))))
+         (t (cl-incf position (+ 2 (gdocs--bytes-number head 2 2)))))))
+    size))
+
+(defun gdocs--image-file-info (file)
+  "Return the type and size of image FILE, or signal a `user-error'.
+The result is a plist: `:mime' is \"image/png\" or \"image/jpeg\",
+`:bytes' the file's length, and `:pixel-width' and `:pixel-height' the
+size its header gives.  A file Google Docs does not take is refused:
+another format, or more than `gdocs--image-max-bytes' bytes,
+`gdocs--image-max-pixels' pixels or `gdocs--image-max-side' pixels a
+side."
+  (let ((name (abbreviate-file-name file)))
+    (unless (file-regular-p file)
+      (user-error "gdocs: Push refused: the image %s does not exist; correct the link" name))
+    (unless (file-readable-p file)
+      (user-error "gdocs: Push refused: the image %s cannot be read; check its permissions"
+                  name))
+    (let* ((bytes (file-attribute-size (file-attributes file)))
+           (head (gdocs--file-bytes file 0 24))
+           (type (cond ((and (length= head 24)
+                             (string-prefix-p (unibyte-string #x89 ?P ?N ?G ?\r ?\n #x1a ?\n)
+                                              head)
+                             (equal (substring head 12 16) "IHDR"))
+                        "image/png")
+                       ((string-prefix-p (unibyte-string #xff #xd8 #xff) head)
+                        "image/jpeg")))
+           (size (pcase type
+                   ("image/png" (cons (gdocs--bytes-number head 16 4)
+                                      (gdocs--bytes-number head 20 4)))
+                   ("image/jpeg" (gdocs--jpeg-size file bytes)))))
+      (cond
+       ((null type)
+        (user-error "gdocs: Push refused: %s is not a PNG or JPEG image; save it as PNG" name))
+       ((> bytes gdocs--image-max-bytes)
+        (user-error "gdocs: Push refused: the image %s is %s; Google Docs takes images up to %s"
+                    name (file-size-human-readable bytes)
+                    (file-size-human-readable gdocs--image-max-bytes)))
+       ((not (and size (> (car size) 0) (> (cdr size) 0)))
+        (user-error "gdocs: Push refused: the size of the image %s cannot be read; save it again"
+                    name))
+       ((or (>= (car size) gdocs--image-max-side) (>= (cdr size) gdocs--image-max-side)
+            (> (* (car size) (cdr size)) gdocs--image-max-pixels))
+        (user-error "gdocs: Push refused: the image %s is %dx%d pixels; Google Docs takes at most %d megapixels and fewer than %d pixels a side; scale it down"
+                    name (car size) (cdr size) (/ gdocs--image-max-pixels 1000000)
+                    gdocs--image-max-side)))
+      (list :mime type :bytes bytes :pixel-width (car size) :pixel-height (cdr size)))))
+
+(defun gdocs--image-link-p (link)
+  "Return non-nil when Org LINK shows an image.
+It is a `file' link without description to a file whose name is an
+image's, see `gdocs--image-file-regexp'."
+  (and (eq (org-element-type link) 'link)
+       (equal (org-element-property :type link) "file")
+       (null (org-element-property :contents-begin link))
+       (let ((case-fold-search t))
+         (string-match-p gdocs--image-file-regexp (org-element-property :path link)))))
+
+(defun gdocs--image-link-alone-p (link)
+  "Return non-nil when image LINK is alone on its line of a paragraph.
+Only blanks are around it on the line, and the paragraph is not part of
+a list, table or block.  Each line of a synced paragraph is a paragraph
+of the document, so such a link is a standalone image."
+  (let* ((paragraph (org-element-property :parent link))
+         (contents (and (eq (org-element-type paragraph) 'paragraph)
+                        (org-element-contents paragraph)))
+         (tail (memq link contents))
+         (previous (car (last (seq-take contents (- (length contents) (length tail))))))
+         (next (cadr tail)))
+    (and tail
+         (memq (org-element-type (org-element-property :parent paragraph))
+               '(section org-data))
+         (or (null previous)
+             (and (stringp previous)
+                  (string-match-p "\\(?:\\`\\|\n\\)[ \t]*\\'" previous)
+                  (or (string-search "\n" previous) (eq previous (car contents)))))
+         (or (null next)
+             (and (stringp next) (string-match-p "\\`[ \t]*\\(?:\n\\|\\'\\)" next))))))
+
+(defun gdocs--paragraph-first-image-link (paragraph)
+  "Return the image link alone on the first line of Org PARAGRAPH, or nil.
+See `gdocs--image-link-alone-p'."
+  (let ((first (seq-find (lambda (node)
+                           (not (and (stringp node) (string-match-p "\\`[ \t]*\\'" node))))
+                         (org-element-contents paragraph))))
+    (and (gdocs--image-link-p first)
+         (gdocs--image-link-alone-p first)
+         first)))
+
+(defun gdocs--org-node-tab (node)
+  "Return the `GDOC_TAB' of the nearest heading around Org NODE, or nil."
+  (let ((parent (org-element-property :parent node)) tab)
+    (while (and parent (not tab))
+      (when (eq (org-element-type parent) 'headline)
+        (setq tab (org-element-property :GDOC_TAB parent)))
+      (setq parent (org-element-property :parent parent)))
+    tab))
+
+(defun gdocs--image-link-width (attributes)
+  "Return the width in points that `#+attr_gdocs' ATTRIBUTES ask for, or nil.
+ATTRIBUTES are the keyword's values as Org parses them.  `:width' is
+the only attribute; anything else is refused."
+  (let ((tokens (split-string (string-join attributes " ") "[ \t]+" t))
+        width)
+    (while tokens
+      (let ((key (pop tokens))
+            (value (pop tokens)))
+        (unless (equal key ":width")
+          (user-error "gdocs: Push refused: #+attr_gdocs takes only :width, not %s" key))
+        (unless (and value
+                     (string-match-p "\\`[0-9]+\\(?:\\.[0-9]+\\)?\\'" value)
+                     (> (string-to-number value) 0))
+          (user-error "gdocs: Push refused: #+attr_gdocs :width takes a positive number of points, not %s"
+                      (or value "nothing")))
+        (setq width (float (string-to-number value)))))
+    width))
+
+(defun gdocs--local-image-links (body directory)
+  "Return the image links of Org BODY that a push uploads.
+An image link, see `gdocs--image-link-p', alone on its line of a
+paragraph outside lists, tables and blocks is a new image:
+`[[file:chart.png]]'.  `#+attr_gdocs: :width N' on the line above it
+sets the image's width in points.  A relative path is read from
+DIRECTORY.
+
+Each link is a plist: `:begin' and `:end' delimit its line in BODY,
+with the attribute lines above it but without the newline; `:file' is
+the image file; `:width' the width it asks for, or nil; `:tab' the
+`GDOC_TAB' of the nearest heading that has one; the other keys are
+from `gdocs--image-file-info'.
+
+An image link anywhere else, a file that cannot be uploaded, and
+`#+attr_gdocs' anywhere else are refused: the push would otherwise send
+a link to a local file, or drop the attribute."
+  (with-temp-buffer
+    (let ((org-inhibit-startup t))
+      (insert body))
+    (gdocs--org-scratch-mode)
+    (let ((links nil)
+          (attributed nil))
+      (org-element-map (org-element-parse-buffer) (cons 'link org-element-all-elements)
+        (lambda (node)
+          (when (or (org-element-property :attr_gdocs node)
+                    (and (eq (org-element-type node) 'keyword)
+                         (equal (upcase (org-element-property :key node)) "ATTR_GDOCS")))
+            (push node attributed))
+          (when (gdocs--image-link-p node)
+            (unless (gdocs--image-link-alone-p node)
+              (let ((parent (org-element-property :parent node)))
+                (user-error
+                 (if (and (eq (org-element-type parent) 'paragraph)
+                          (memq (org-element-type (org-element-property :parent parent))
+                                '(section org-data)))
+                     "gdocs: Push refused: the image link [[%s]] shares its line with text; put it on a line of its own to insert the image, or give it a description to push a link"
+                   "gdocs: Push refused: the image link [[%s]] is in a list, table, heading or block; put it on a line of its own outside them to insert the image, or give it a description to push a link")
+                 (org-element-property :raw-link node))))
+            (let* ((paragraph (org-element-property :parent node))
+                   (first (eq node (gdocs--paragraph-first-image-link paragraph)))
+                   (line (save-excursion
+                           (goto-char (org-element-property :begin node))
+                           (cons (line-beginning-position) (line-end-position))))
+                   (file (expand-file-name (org-element-property :path node) directory)))
+              (push (append (list :begin (1- (if first
+                                                 (org-element-property :begin paragraph)
+                                               (car line)))
+                                  :end (1- (cdr line))
+                                  :file file
+                                  :width (and first
+                                              (gdocs--image-link-width
+                                               (org-element-property :attr_gdocs paragraph)))
+                                  :tab (gdocs--org-node-tab node))
+                            (gdocs--image-file-info file))
+                    links)))))
+      (dolist (node attributed)
+        (unless (and (eq (org-element-type node) 'paragraph)
+                     (gdocs--paragraph-first-image-link node))
+          (user-error "gdocs: Push refused: #+attr_gdocs applies only to an image link on the line after it, such as [[file:chart.png]]")))
+      (nreverse links))))
+
+(defun gdocs--page-text-width (ops)
+  "Return the width in points between the side margins of a tab's pages.
+OPS are the tab's operations.  Its `document' style sets the page width
+and margins; by default they are a Letter page's, with one-inch margins."
+  (let ((width 612.0) (left 72.0) (right 72.0))
+    (dolist (op ops)
+      (when (and (equal (alist-get 'ty op) "as") (equal (alist-get 'st op) "document"))
+        (let ((sm (alist-get 'sm op)))
+          (when (numberp (alist-get 'ds_pw sm)) (setq width (float (alist-get 'ds_pw sm))))
+          (when (numberp (alist-get 'ds_ml sm)) (setq left (float (alist-get 'ds_ml sm))))
+          (when (numberp (alist-get 'ds_mr sm)) (setq right (float (alist-get 'ds_mr sm)))))))
+    (max 1.0 (- width left right))))
+
+(defun gdocs--link-text-width (link state)
+  "Return the text width of the pages of the tab that image LINK is in.
+STATE is the fresh edit state; see `gdocs--page-text-width'."
+  (let* ((tabs (plist-get state :tabs))
+         (tab (or (seq-find (lambda (tab) (equal (plist-get tab :id) (plist-get link :tab)))
+                            tabs)
+                  (car tabs))))
+    (gdocs--page-text-width (if tab (plist-get tab :ops) (plist-get state :ot-ops)))))
+
+(defun gdocs--image-points (link upload text-width)
+  "Return (WIDTH . HEIGHT), in points, of the image that LINK inserts.
+UPLOAD gives the image's size in pixels.  The width LINK asks for is
+used; otherwise the image has its natural size, a pixel being
+`gdocs--points-per-pixel' points, scaled down to TEXT-WIDTH as the Docs
+editor does.  The height keeps the image's proportions.  Both are
+rounded to a hundredth of a point."
+  (let* ((pixel-width (plist-get upload :pixel-width))
+         (pixel-height (plist-get upload :pixel-height))
+         (width (or (plist-get link :width)
+                    (min (* pixel-width gdocs--points-per-pixel) text-width)))
+         (round (lambda (points) (max 0.01 (/ (fround (* points 100)) 100.0)))))
+    (cons (funcall round width)
+          (funcall round (/ (* width pixel-height) (float pixel-width))))))
+
+(defun gdocs--body-with-images (body links uploads state)
+  "Return BODY with each image link written as the new image it inserts.
+LINKS are from `gdocs--local-image-links', UPLOADS map each linked file
+to its upload, see `gdocs--upload-images-async', and STATE is the fresh
+edit state.  A link becomes the placeholder of a new image,
+`#+gdocs_inline_object: image new WIDTHxHEIGHT content-id=CONTENT',
+which the push creates like a copied image; `gdocs--image-points' sizes
+it for the page of its tab."
+  (let ((parts nil) (start 0))
+    (dolist (link links)
+      (let* ((upload (or (alist-get (plist-get link :file) uploads nil nil #'equal)
+                         (error "gdocs: %s was not uploaded"
+                                (abbreviate-file-name (plist-get link :file)))))
+             (size (gdocs--image-points link upload (gdocs--link-text-width link state))))
+        (push (substring body start (plist-get link :begin)) parts)
+        (push (gdocs--render-inline-object
+               (list :kind :inline-object :entity-id "new" :object-kind :image
+                     :content-id (plist-get upload :content-id)
+                     :width (car size) :height (cdr size)))
+              parts)
+        (setq start (plist-get link :end))))
+    (push (substring body start) parts)
+    (apply #'concat (nreverse parts))))
+
+(defun gdocs--stand-in-uploads (links)
+  "Return uploads that stand in for those of image LINKS before they exist.
+Each has the size its file's header gives and a content id no image
+has, so a push can be planned, and refused, before anything is
+uploaded.  See `gdocs--upload-images-async' for the shape."
+  (let ((count 0))
+    (mapcar (lambda (link)
+              (cons (plist-get link :file)
+                    (list :content-id (format "gdocs-upload-%d" (cl-incf count))
+                          :pixel-width (plist-get link :pixel-width)
+                          :pixel-height (plist-get link :pixel-height))))
+            (seq-uniq links (lambda (a b) (equal (plist-get a :file) (plist-get b :file)))))))
+
+(defun gdocs--image-upload-headers (doc-id)
+  "Return the headers that every image upload request to DOC-ID sends."
+  (append `(("Origin" . "https://docs.google.com")
+            ("Referer" . ,(format "https://docs.google.com/document/d/%s/edit" doc-id))
+            ("User-Agent" . ,gdocs-default-user-agent))
+          (gdocs--auth-headers)))
+
+(defun gdocs--image-upload-start-body (doc-id file info)
+  "Return the JSON body that starts the upload of image FILE to DOC-ID.
+INFO is from `gdocs--image-file-info'.  This is the Docs editor's
+session request: the file's name and size, then the upload's fields."
+  (json-serialize
+   `((protocolVersion . "0.8")
+     (createSessionRequest
+      (fields
+       . ,(vconcat
+           (list `((external (name . "file")
+                             (filename . ,(file-name-nondirectory file))
+                             (size . ,(plist-get info :bytes)))))
+           (mapcar (lambda (field)
+                     `((inlined (name . ,(car field))
+                                (content . ,(cdr field))
+                                (contentType . "text/plain"))))
+                   `(("uploadMediaType" . "photo")
+                     ("mimeType" . ,(plist-get info :mime))
+                     ("containingCosmoId" . ,doc-id)))))))))
+
+(defun gdocs--image-upload-error (info)
+  "Return why Google refused an image upload, from its customer INFO."
+  (pcase (and (alist-get 'errorType info)
+              (string-to-number (format "%s" (alist-get 'errorType info))))
+    (2 "the document has as many images as Google Docs allows")
+    (3 "the document's images reach the total size Google Docs allows")
+    (4 "your Google Drive is full")
+    (5 "the image is larger than Google Docs takes")
+    (6 "the image is smaller than Google Docs takes")
+    (7 "the image is too large or has too many frames")
+    (_ (pcase (alist-get 'type info)
+         ("unauthorized" "you may not add images to this document")
+         ("invalid_mime_type" "Google Docs does not take this type of image")
+         (_ "Google refused the image")))))
+
+(defun gdocs--image-upload-result (response code info callback)
+  "Decode the final RESPONSE, of HTTP status CODE, of an image upload.
+INFO is the file's, from `gdocs--image-file-info'.  Call CALLBACK as
+`gdocs--upload-image-async' describes.  The size Google read from the
+image is used; the file header's is a fallback."
+  (let* ((parsed (condition-case nil
+                     (json-parse-string (or response "") :object-type 'alist
+                                        :array-type 'list :null-object nil :false-object nil)
+                   (error nil)))
+         (session (and (listp parsed)
+                       (or (alist-get 'sessionStatus parsed) (alist-get 'errorMessage parsed))))
+         (completion (alist-get 'completionInfo
+                                (alist-get 'uploader_service.GoogleRupioAdditionalInfo
+                                           (alist-get 'additionalInfo session))))
+         (status (alist-get 'status completion))
+         (customer (alist-get 'customerSpecificInfo completion))
+         (content-id (alist-get 'id customer))
+         (dimension (lambda (key fallback)
+                      (let ((value (alist-get key customer)))
+                        (or (and (stringp value) (string-match-p "\\`[1-9][0-9]*\\'" value)
+                                 (string-to-number value))
+                            (and (natnump value) (> value 0) value)
+                            fallback)))))
+    (cond
+     ((and (equal status "SUCCESS") (not (alist-get 'errorType customer))
+           (gdocs--valid-inline-object-id-p content-id))
+      (funcall callback
+               (list :content-id content-id
+                     :pixel-width (funcall dimension 'width (plist-get info :pixel-width))
+                     :pixel-height (funcall dimension 'height (plist-get info :pixel-height)))
+               nil))
+     ((or customer (member status '("FAILURE" "REJECTED")))
+      (funcall callback nil (gdocs--image-upload-error customer)))
+     (t
+      (funcall callback nil (format "the upload has no result (HTTP %s)" code))))))
+
+(defun gdocs--upload-image-async (doc-id state file info callback)
+  "Upload image FILE into DOC-ID as the Docs editor does.
+STATE is the fresh edit state, whose token and user id authorize the
+upload, and INFO is from `gdocs--image-file-info'.  CALLBACK is called
+once as (CALLBACK UPLOAD ERR): UPLOAD is a plist with the image's
+`:content-id', `:pixel-width' and `:pixel-height', and ERR says why the
+upload failed.  See the commentary of this section for the protocol."
+  (let ((url (format "%s?token=%s&ouid=%s&includes_info_params=true"
+                     gdocs--image-upload-url
+                     (url-hexify-string (or (plist-get state :token) ""))
+                     (url-hexify-string (or (plist-get state :ouid) ""))))
+        (name (file-name-nondirectory file)))
+    (gdocs--curl-async
+     url "POST"
+     (append `(("Content-Type" . "text/plain;charset=UTF-8")
+               ("X-Goog-Upload-Protocol" . "resumable")
+               ("X-Goog-Upload-Command" . "start")
+               ("X-Goog-Upload-Content-Length" . ,(number-to-string (plist-get info :bytes))))
+             ;; The editor names the file only when the name is printable ASCII.
+             (and (string-match-p "\\`[ -~]*\\'" name)
+                  `(("X-Goog-Upload-File-Name" . ,name)))
+             (gdocs--image-upload-headers doc-id))
+     (gdocs--image-upload-start-body doc-id file info)
+     (lambda (response code err headers)
+       (let ((status (alist-get "x-goog-upload-status" headers nil nil #'equal))
+             (session (alist-get "x-goog-upload-url" headers nil nil #'equal)))
+         (cond
+          (err (funcall callback nil err))
+          ;; A session refused at once is final with its result.
+          ((equal status "final")
+           (gdocs--image-upload-result response code info callback))
+          ((not (and (eql code 200) (equal status "active") session))
+           (funcall callback nil (format "the upload did not start (HTTP %s)" code)))
+          (t
+           (gdocs--curl-async
+            session "PUT"
+            (append `(("Content-Type" . ,(plist-get info :mime))
+                      ("X-Goog-Upload-Command" . "upload, finalize")
+                      ("X-Goog-Upload-Offset" . "0"))
+                    (gdocs--image-upload-headers doc-id))
+            nil
+            (lambda (response code err)
+              (if err
+                  (funcall callback nil err)
+                (gdocs--image-upload-result response code info callback)))
+            file)))))
+     nil t)))
+
+(defun gdocs--upload-images-async (doc-id state links callback)
+  "Upload the image files of LINKS into DOC-ID, one after the other.
+STATE is the fresh edit state and LINKS are from
+`gdocs--local-image-links'; a file linked twice is uploaded once.
+CALLBACK is called once as (CALLBACK UPLOADS ERR): UPLOADS is an alist
+from each file to its upload, see `gdocs--upload-image-async', and ERR
+names the file that could not be uploaded, and why."
+  (let ((pending (seq-uniq links (lambda (a b)
+                                   (equal (plist-get a :file) (plist-get b :file)))))
+        (uploads nil))
+    (cl-labels
+        ((next ()
+           (if (null pending)
+               (funcall callback (nreverse uploads) nil)
+             (let* ((link (pop pending))
+                    (file (plist-get link :file)))
+               (gdocs--upload-image-async
+                doc-id state file link
+                (lambda (upload err)
+                  (if err
+                      (funcall callback nil (format "the image %s was not uploaded: %s"
+                                                    (abbreviate-file-name file) err))
+                    (gdocs-log 'info "Push %s: uploaded %s" doc-id (abbreviate-file-name file))
+                    (push (cons file upload) uploads)
+                    (next))))))))
+      (next))))
+
+(defun gdocs--push-with-images (doc-id buf local-rev local-body state links owner)
+  "Push LOCAL-BODY of BUF to DOC-ID after uploading its image LINKS.
+STATE is the fresh edit state, LOCAL-REV the buffer's revision and
+LINKS are from `gdocs--local-image-links'.  The push is first planned
+with stand-in uploads, see `gdocs--stand-in-uploads', so a push that is
+refused uploads nothing.  The images are then uploaded, and the tab
+push, see `gdocs--tab-push-async', writes each link as a new image, see
+`gdocs--body-with-images'.  A single-tab document has no fallback to
+`gdocs-push-backend' here, since a whole-body push cannot create images.
+OWNER is the sync mutex token; it is released exactly once."
+  (let ((tab-state (gdocs--single-tab-state state)))
+    (cl-flet ((fail (reason)
+                (gdocs--sync-release owner)
+                (gdocs-log 'warn "Push %s: %s" doc-id reason)))
+      (condition-case sig
+          (progn
+            (unless (equal local-rev (format "%s" (plist-get state :revision)))
+              (user-error "refusing push: remote rev %s != local %s; pull before pushing"
+                          (plist-get state :revision) local-rev))
+            (let ((stand-ins (gdocs--stand-in-uploads links)))
+              (gdocs--tab-push-plan
+               doc-id tab-state
+               (gdocs--body-with-images local-body links stand-ins tab-state)
+               stand-ins))
+            (gdocs--upload-images-async
+             doc-id state links
+             (lambda (uploads err)
+               (if err
+                   (fail err)
+                 (condition-case sig
+                     (gdocs--tab-push-async
+                      doc-id buf local-rev local-body tab-state owner nil uploads
+                      (gdocs--body-with-images local-body links uploads tab-state))
+                   (error (fail (error-message-string sig))))))))
+        (error (fail (error-message-string sig)))))))
 
 ;;; -------------------------------------------------------------------------
 ;;; Discussions (comments) endpoints
@@ -13959,7 +14559,11 @@ The command returns after dispatch.  A package-wide synchronization lock skips
 overlapping work and remains held until the asynchronous chain finishes.
 Failures are logged as warnings.  Comment changes in the `* Comments'
 subtree, see `gdocs--local-comment-intents', and a new multi-tab
-`#+title:', see `gdocs--push-title-async', are sent first.  A successful
+`#+title:', see `gdocs--push-title-async', are sent first.  An Org link
+to a PNG or JPEG file alone on its line, `[[file:chart.png]]', is a new
+image: its file is checked before anything is sent and uploaded before
+the body is saved, see `gdocs--local-image-links' and
+`gdocs--push-with-images'.  A successful
 save or verified no-op updates GDOC_REVISION, GDOC_CONTENT_HASH, and
 GDOC_SYNCED_AT and marks the buffer
 synced.  After an ambiguous post-dispatch failure, refetch and compare the
@@ -13979,7 +14583,8 @@ writing a final hash baseline."
                  (local-body (gdocs--buffer-body-as-plain)))
             (unless (and local-rev (not (string-empty-p local-rev)))
               (user-error "gdocs: no GDOC_REVISION on this buffer — pull first"))
-            (let* ((found (gdocs--local-comment-intents))
+            (let* ((links (gdocs--local-image-links local-body default-directory))
+                   (found (gdocs--local-comment-intents))
                    (intents (car found))
                    (title (gdocs--local-title-intent)))
               (when (> (cdr found) 0)
@@ -13988,7 +14593,7 @@ writing a final hash baseline."
                            doc-id (cdr found) (if (= (cdr found) 1) " is" "s are")))
               (if (not (or intents title))
                   (gdocs--push-remotely-async-1
-                   doc-id buf local-rev local-body owner)
+                   doc-id buf local-rev local-body owner links)
                 ;; Comments and the name are sent first; the body push
                 ;; then runs as usual.
                 (cl-labels
@@ -14005,7 +14610,7 @@ writing a final hash baseline."
                      (body ()
                        (condition-case sig
                            (gdocs--push-remotely-async-1
-                            doc-id buf local-rev local-body owner)
+                            doc-id buf local-rev local-body owner links)
                          (error
                           (gdocs--sync-release owner)
                           (gdocs-log 'warn "Push %s: %s" doc-id
@@ -14030,11 +14635,13 @@ writing a final hash baseline."
           (gdocs--sync-release owner))))))
 
 (defun gdocs--push-remotely-async-1
-    (doc-id buf local-rev local-body owner)
+    (doc-id buf local-rev local-body owner &optional links)
   "Background driver for `gdocs-push-remotely'.
 Single GET on /edit gives both the edit state and the modelChunk we
 decode into the org view we diff against. Releases the sync mutex on
-completion or error."
+completion or error.  LINKS are the image links of LOCAL-BODY, see
+`gdocs--local-image-links'; when there are any, the push uploads them
+first, see `gdocs--push-with-images'."
   ;; Editor save sessions expire server-side within minutes of inactivity;
   ;; a sporadic push must start from a fresh session id or the /save is
   ;; rejected (400/err 3).
@@ -14065,6 +14672,9 @@ completion or error."
              (funcall release "edit state could not be decoded: no model chunks"))
             ((not (and token ouid remote-rev))
              (funcall release "missing token/ouid/rev"))
+            (links
+             (setq done t)
+             (gdocs--push-with-images doc-id buf local-rev local-body state links owner))
             ((plist-get state :tabs)
              (setq done t)
              ;; The document's name, the `#+title:' line, is sent before,

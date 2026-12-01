@@ -1710,7 +1710,7 @@ records and its resolved state."
                    (push (list :comments (length intents)) calls)
                    (funcall callback nil 3 5)))
                 ((symbol-function 'gdocs--push-remotely-async-1)
-                 (lambda (_doc-id _buf rev body owner)
+                 (lambda (_doc-id _buf rev body owner &optional _links)
                    (push (list :body rev body) calls)
                    (gdocs--sync-release owner))))
         (gdocs-push-remotely))
@@ -4312,7 +4312,7 @@ Each request to Google is pushed to REQUESTS as (URL METHOD BODY)."
                    (push (list :rename title) calls)
                    (funcall callback nil 5 6)))
                 ((symbol-function 'gdocs--push-remotely-async-1)
-                 (lambda (_doc-id _buf rev _body owner)
+                 (lambda (_doc-id _buf rev _body owner &optional _links)
                    (push (list :body rev) calls)
                    (gdocs--sync-release owner))))
         (gdocs-push-remotely))
@@ -9063,6 +9063,487 @@ used."
       (should (= (gdocs--run-op "synthetic" state intent) 2)))
     (should (= save-count 1))
     (should (= fetch-count 1))))
+
+;;; Image uploads
+
+(defun gdocs-test--be32 (number)
+  "Return NUMBER as four big-endian bytes."
+  (unibyte-string (logand (ash number -24) 255) (logand (ash number -16) 255)
+                  (logand (ash number -8) 255) (logand number 255)))
+
+(defun gdocs-test--image-file (name width height &optional directory)
+  "Write an image of WIDTH by HEIGHT pixels named NAME and return its path.
+NAME's extension chooses PNG or JPEG; only the header that gives the
+size is real.  The file goes to DIRECTORY, or a new temporary one."
+  (let ((file (expand-file-name name (or directory (make-temp-file "gdocs-images-" t))))
+        (coding-system-for-write 'binary))
+    (with-temp-file file
+      (set-buffer-multibyte nil)
+      (insert (if (string-match-p "\\.jpe?g\\'" name)
+                  (concat (unibyte-string #xff #xd8)
+                          ;; An APP0 segment that the size reader skips.
+                          (unibyte-string #xff #xe0 0 16) (make-string 14 ?j)
+                          (unibyte-string #xff #xc0 0 17 8
+                                          (ash height -8) (logand height 255)
+                                          (ash width -8) (logand width 255) 3)
+                          (make-string 9 0))
+                (concat (unibyte-string #x89 ?P ?N ?G ?\r ?\n #x1a ?\n 0 0 0 13)
+                        "IHDR" (gdocs-test--be32 width) (gdocs-test--be32 height)
+                        (unibyte-string 8 2 0 0 0)))))
+    file))
+
+(defun gdocs-test--upload-response (customer &optional status)
+  "Return the final response of an upload whose result is CUSTOMER.
+STATUS is the completion status, SUCCESS by default."
+  (json-serialize
+   `((sessionStatus
+      (state . "FINALIZED")
+      (additionalInfo
+       (uploader_service.GoogleRupioAdditionalInfo
+        (completionInfo (status . ,(or status "SUCCESS"))
+                        (customerSpecificInfo . ,customer))))))))
+
+(defvar gdocs-test--upload-requests nil
+  "Requests that `gdocs-test--upload-server' received, latest first.")
+
+(defun gdocs-test--upload-server (results)
+  "Return a `gdocs--curl-async' stand-in that answers image uploads.
+RESULTS lists the customer info of each finished upload in turn.  Every
+request is recorded in `gdocs-test--upload-requests'."
+  (lambda (url method headers body callback &optional body-file response-headers)
+    (push (list :url url :method method :headers headers :body body
+                :body-file body-file :response-headers response-headers)
+          gdocs-test--upload-requests)
+    (if (equal method "POST")
+        (funcall callback "" 200 nil
+                 '(("x-goog-upload-status" . "active")
+                   ("x-goog-upload-url" . "https://docs.google.com/upload/document/resumable?upload_id=session")))
+      (funcall callback (gdocs-test--upload-response (pop results)) 200 nil))))
+
+(ert-deftest gdocs-test-image-file-info-reads-png-and-jpeg ()
+  "The type and size of an image come from its header; others are refused."
+  (let ((directory (make-temp-file "gdocs-images-" t)))
+    (should (equal (gdocs--image-file-info
+                    (gdocs-test--image-file "chart.png" 1600 900 directory))
+                   '(:mime "image/png" :bytes 29 :pixel-width 1600 :pixel-height 900)))
+    (should (equal (gdocs--image-file-info
+                    (gdocs-test--image-file "photo.jpg" 640 480 directory))
+                   '(:mime "image/jpeg" :bytes 39 :pixel-width 640 :pixel-height 480)))
+    (with-temp-file (expand-file-name "fake.png" directory) (insert "not an image"))
+    (dolist (case `((,(expand-file-name "fake.png" directory) . "not a PNG or JPEG")
+                    (,(expand-file-name "gone.png" directory) . "does not exist")
+                    (,(gdocs-test--image-file "huge.png" 6000 5000 directory) . "25 megapixels")
+                    (,(gdocs-test--image-file "tall.png" 10 40000 directory) . "fewer than 32767")
+                    (,(gdocs-test--image-file "empty.png" 0 10 directory) . "cannot be read")))
+      (let ((err (should-error (gdocs--image-file-info (car case)) :type 'user-error)))
+        (should (string-match-p (cdr case) (error-message-string err)))))))
+
+(ert-deftest gdocs-test-image-links-are-alone-on-their-line ()
+  "An image link alone on its line is found with its line and attributes."
+  (let* ((directory (make-temp-file "gdocs-images-" t))
+         (_ (gdocs-test--image-file "a.png" 160 80 directory))
+         (_ (gdocs-test--image-file "b.jpg" 120 90 directory))
+         (body (concat "* Tab\n:PROPERTIES:\n:GDOC_TAB: t.x\n:END:\nBefore\n"
+                       "#+attr_gdocs: :width 300\n[[file:a.png]]\n  [[./b.jpg]]  \nAfter\n"))
+         (links (gdocs--local-image-links body directory)))
+    (should (equal (mapcar (lambda (link)
+                             (list (substring body (plist-get link :begin) (plist-get link :end))
+                                   (file-name-nondirectory (plist-get link :file))
+                                   (plist-get link :width) (plist-get link :tab)
+                                   (plist-get link :mime)))
+                           links)
+                   '(("#+attr_gdocs: :width 300\n[[file:a.png]]" "a.png" 300.0 "t.x" "image/png")
+                     ("  [[./b.jpg]]  " "b.jpg" nil "t.x" "image/jpeg"))))
+    (should (equal (plist-get (car links) :file) (expand-file-name "a.png" directory)))
+    (should-not (gdocs--local-image-links "[[file:a.png][Chart]] and [[https://x.png]]\n"
+                                          directory))))
+
+(ert-deftest gdocs-test-image-links-elsewhere-are-refused ()
+  "An image link that would push as a link, or a stray attribute, is refused."
+  (let ((directory (make-temp-file "gdocs-images-" t)))
+    (gdocs-test--image-file "a.png" 160 80 directory)
+    (dolist (case '(("See [[file:a.png]] here\n" . "shares its line")
+                    ("*bold* [[file:a.png]]\n" . "shares its line")
+                    ("- [[file:a.png]]\n" . "in a list, table")
+                    ("| [[file:a.png]] |\n" . "in a list, table")
+                    ("* [[file:a.png]]\n" . "in a list, table")
+                    ("#+begin_quote\n[[file:a.png]]\n#+end_quote\n" . "in a list, table")
+                    ("[[file:chart.svg]]\n" . "does not exist")
+                    ("#+attr_gdocs: :width 3\nText\n[[file:a.png]]\n" . "attr_gdocs applies")
+                    ("#+attr_gdocs: :width 3\n\n[[file:a.png]]\n" . "attr_gdocs applies")
+                    ("#+attr_gdocs: :height 3\n[[file:a.png]]\n" . "only :width, not :height")
+                    ("#+attr_gdocs: :width -3\n[[file:a.png]]\n" . "positive number of points")
+                    ("#+attr_gdocs: :width\n[[file:a.png]]\n" . "not nothing")))
+      (let ((err (should-error (gdocs--local-image-links (car case) directory)
+                               :type 'user-error)))
+        (should (string-search (cdr case) (error-message-string err)))))))
+
+(ert-deftest gdocs-test-image-size-fits-the-page ()
+  "A new image has its natural size, scaled down to the text width."
+  (should (= (gdocs--page-text-width nil) 468.0))
+  (should (= (gdocs--page-text-width
+              '(((ty . "as") (st . "document") (si . 0) (ei . 0)
+                 (sm (ds_pw . 595.0) (ds_ml . 36.0)))
+                ((ty . "as") (st . "document") (si . 0) (ei . 0) (sm (ds_mr . 50)))))
+             509.0))
+  (should (equal (gdocs--image-points nil '(:pixel-width 160 :pixel-height 80) 468.0)
+                 '(120.0 . 60.0)))
+  (should (equal (gdocs--image-points nil '(:pixel-width 1000 :pixel-height 300) 468.0)
+                 '(468.0 . 140.4)))
+  (should (equal (gdocs--image-points '(:width 200.0) '(:pixel-width 1000 :pixel-height 300)
+                                      468.0)
+                 '(200.0 . 60.0)))
+  (should (equal (gdocs--image-points nil '(:pixel-width 3 :pixel-height 7) 468.0)
+                 '(2.25 . 5.25))))
+
+(ert-deftest gdocs-test-image-links-become-new-image-placeholders ()
+  "Each image link is written as a new image of its upload, once per file."
+  (let* ((directory (make-temp-file "gdocs-images-" t))
+         (_ (gdocs-test--image-file "a.png" 160 80 directory))
+         (body "Intro\n#+attr_gdocs: :width 60\n[[file:a.png]]\n\n[[file:a.png]]\nEnd\n")
+         (links (gdocs--local-image-links body directory))
+         (stand-ins (gdocs--stand-in-uploads links))
+         (uploads `((,(expand-file-name "a.png" directory)
+                     :content-id "s-blob-v1-IMAGE-new" :pixel-width 160 :pixel-height 80))))
+    (should (length= stand-ins 1))
+    (should (equal (plist-get (cdar stand-ins) :content-id) "gdocs-upload-1"))
+    (should (equal (gdocs--body-with-images body links uploads '(:ot-ops nil))
+                   (concat "Intro\n"
+                           "#+gdocs_inline_object: image new 60x30 content-id=s-blob-v1-IMAGE-new\n\n"
+                           "#+gdocs_inline_object: image new 120x60 content-id=s-blob-v1-IMAGE-new\n"
+                           "End\n")))))
+
+(ert-deftest gdocs-test-image-upload-follows-the-editor-protocol ()
+  "An upload starts a resumable session, then sends the file and reads its id."
+  (let* ((file (gdocs-test--image-file "chart.png" 160 80))
+         (info (gdocs--image-file-info file))
+         (gdocs-auth-function (lambda () '(("Cookie" . "synthetic"))))
+         (gdocs-test--upload-requests nil)
+         result)
+    (cl-letf (((symbol-function 'gdocs--curl-async)
+               (gdocs-test--upload-server
+                '(((id . "s-blob-v1-IMAGE-new") (width . "160") (height . "80")
+                   (mimeType . "png") (serviceId . "photo"))))))
+      (gdocs--upload-image-async "doc" '(:token "to/ken" :ouid "42") file info
+                                 (lambda (&rest args) (setq result args))))
+    (should (equal result '((:content-id "s-blob-v1-IMAGE-new" :pixel-width 160 :pixel-height 80)
+                            nil)))
+    (pcase-let ((`(,upload ,start) gdocs-test--upload-requests))
+      (should (equal (plist-get start :url)
+                     "https://docs.google.com/upload/document/resumable?token=to%2Fken&ouid=42&includes_info_params=true"))
+      (should (equal (plist-get start :method) "POST"))
+      (should (plist-get start :response-headers))
+      (dolist (header '(("X-Goog-Upload-Protocol" . "resumable")
+                        ("X-Goog-Upload-Command" . "start")
+                        ("X-Goog-Upload-Content-Length" . "29")
+                        ("X-Goog-Upload-File-Name" . "chart.png")
+                        ("Cookie" . "synthetic")))
+        (should (member header (plist-get start :headers))))
+      (should (equal (json-parse-string (plist-get start :body) :object-type 'alist
+                                        :array-type 'list)
+                     '((protocolVersion . "0.8")
+                       (createSessionRequest
+                        (fields ((external (name . "file") (filename . "chart.png") (size . 29)))
+                                ((inlined (name . "uploadMediaType") (content . "photo")
+                                          (contentType . "text/plain")))
+                                ((inlined (name . "mimeType") (content . "image/png")
+                                          (contentType . "text/plain")))
+                                ((inlined (name . "containingCosmoId") (content . "doc")
+                                          (contentType . "text/plain"))))))))
+      (should (equal (plist-get upload :url)
+                     "https://docs.google.com/upload/document/resumable?upload_id=session"))
+      (should (equal (plist-get upload :method) "PUT"))
+      (should (equal (plist-get upload :body-file) file))
+      (should-not (plist-get upload :body))
+      (dolist (header '(("X-Goog-Upload-Command" . "upload, finalize")
+                        ("X-Goog-Upload-Offset" . "0")
+                        ("Content-Type" . "image/png")))
+        (should (member header (plist-get upload :headers)))))))
+
+(ert-deftest gdocs-test-image-upload-reports-refusals ()
+  "A refused, failed or unanswered upload reports why, and gives no id."
+  (let* ((file (gdocs-test--image-file "chart.png" 160 80))
+         (info (gdocs--image-file-info file))
+         (gdocs-auth-function (lambda () '(("Cookie" . "synthetic")))))
+    (cl-flet ((upload-with (server)
+                (let (result)
+                  (cl-letf (((symbol-function 'gdocs--curl-async) server))
+                    (gdocs--upload-image-async "doc" '(:token "t" :ouid "o") file info
+                                               (lambda (&rest args) (setq result args))))
+                  result)))
+      (should (equal (upload-with
+                      (lambda (_url _method _headers _body callback &rest _)
+                        (funcall callback
+                                 (gdocs-test--upload-response '((type . "invalid_mime_type"))
+                                                              "REJECTED")
+                                 200 nil '(("x-goog-upload-status" . "final")))))
+                     '(nil "Google Docs does not take this type of image")))
+      (should (equal (upload-with
+                      (lambda (_url method _headers _body callback &rest _)
+                        (if (equal method "POST")
+                            (funcall callback "" 200 nil
+                                     '(("x-goog-upload-status" . "active")
+                                       ("x-goog-upload-url" . "https://s")))
+                          (funcall callback
+                                   (gdocs-test--upload-response '((errorType . "4")))
+                                   200 nil))))
+                     '(nil "your Google Drive is full")))
+      (should (equal (upload-with
+                      (lambda (_url _method _headers _body callback &rest _)
+                        (funcall callback "denied" 401 nil nil)))
+                     '(nil "the upload did not start (HTTP 401)")))
+      (should (equal (upload-with
+                      (lambda (_url method _headers _body callback &rest _)
+                        (if (equal method "POST")
+                            (funcall callback "" 200 nil
+                                     '(("x-goog-upload-status" . "active")
+                                       ("x-goog-upload-url" . "https://s")))
+                          (funcall callback "<html>" 503 nil))))
+                     '(nil "the upload has no result (HTTP 503)")))
+      (should (equal (upload-with
+                      (lambda (_url _method _headers _body callback &rest _)
+                        (funcall callback nil nil "curl: timeout" nil)))
+                     '(nil "curl: timeout"))))))
+
+(ert-deftest gdocs-test-images-upload-once-per-file-in-order ()
+  "Linked files upload one after the other; a failure names its file."
+  (let* ((directory (make-temp-file "gdocs-images-" t))
+         (a (gdocs-test--image-file "a.png" 160 80 directory))
+         (b (gdocs-test--image-file "b.png" 40 20 directory))
+         (links (gdocs--local-image-links
+                 "[[file:a.png]]\n[[file:b.png]]\n[[file:a.png]]\n" directory))
+         (gdocs-auth-function (lambda () '(("Cookie" . "synthetic"))))
+         (gdocs-test--upload-requests nil)
+         result)
+    (cl-letf (((symbol-function 'gdocs--curl-async)
+               (gdocs-test--upload-server '(((id . "cid-a") (width . "160") (height . "80"))
+                                            ((id . "cid-b"))))))
+      (gdocs--upload-images-async "doc" '(:token "t" :ouid "o") links
+                                  (lambda (&rest args) (setq result args))))
+    ;; A missing size falls back on the file's header.
+    (should (equal result `(((,a :content-id "cid-a" :pixel-width 160 :pixel-height 80)
+                             (,b :content-id "cid-b" :pixel-width 40 :pixel-height 20))
+                            nil)))
+    (should (length= gdocs-test--upload-requests 4))
+    (cl-letf (((symbol-function 'gdocs--curl-async)
+               (gdocs-test--upload-server '(((id . "cid-a")) ((errorType . 5))))))
+      (gdocs--upload-images-async "doc" '(:token "t" :ouid "o") links
+                                  (lambda (&rest args) (setq result args))))
+    (should-not (car result))
+    (should (string-match-p "b\\.png was not uploaded: the image is larger than Google Docs takes"
+                            (cadr result)))))
+
+(ert-deftest gdocs-test-curl-async-sends-a-file-and-reads-headers ()
+  "A file body is sent as is and kept; the final response's headers are read."
+  (let* ((file (gdocs-test--image-file "chart.png" 160 80))
+         process-args stdout-buffer result)
+    (cl-letf (((symbol-function 'make-process)
+               (lambda (&rest args)
+                 (setq process-args args
+                       stdout-buffer (plist-get args :buffer))
+                 'synthetic-process))
+              ((symbol-function 'gdocs--curl-async)
+               gdocs-test--production-curl-async)
+              ((symbol-function 'process-status) (lambda (_proc) 'exit))
+              ((symbol-function 'process-exit-status) (lambda (_proc) 0)))
+      (gdocs--curl-async "https://example.invalid/upload" "PUT" nil nil
+                         (lambda (&rest args) (setq result args))
+                         file t)
+      (let* ((command (plist-get process-args :command))
+             (header-file (nth (1+ (seq-position command "-D" #'equal)) command))
+             (response-file (nth (1+ (seq-position command "-o" #'equal)) command)))
+        (should (equal (nth (1+ (seq-position command "--data-binary" #'equal)) command)
+                       (concat "@" file)))
+        (with-temp-file header-file
+          (insert "HTTP/1.1 100 Continue\r\n\r\nHTTP/2 200\r\n"
+                  "X-Goog-Upload-Status: final\r\ncontent-type: application/json\r\n\r\n"))
+        (with-temp-file response-file (insert "{}"))
+        (with-current-buffer stdout-buffer (insert "200"))
+        (funcall (plist-get process-args :sentinel) 'synthetic-process "finished")
+        (should-not (file-exists-p header-file))
+        (should-not (file-exists-p response-file))))
+    (should (file-exists-p file))
+    (should (equal result '("{}" 200 nil (("x-goog-upload-status" . "final")
+                                          ("content-type" . "application/json")))))))
+
+(defun gdocs-test--image-state (body &optional images)
+  "Return the edit state of a single-tab document holding BODY.
+IMAGES are (ID CONTENT-ID POSITION) of the image entities in BODY."
+  (list :revision 17 :token "token" :ouid "ouid" :ot-body body
+        :ot-ops (cons (gdocs-test--insert-op body)
+                      (mapcan (lambda (image)
+                                `(((ty . "ae") (et . "inline") (id . ,(nth 0 image))
+                                   (epm (ee_eo (i_cid . ,(nth 1 image))
+                                               (i_wth . 468.0) (i_ht . 102.0))))
+                                  ((ty . "te") (id . ,(nth 0 image)) (spi . ,(nth 2 image)))))
+                              images))))
+
+(ert-deftest gdocs-test-uploaded-image-is-created-in-place ()
+  "A new image of an uploaded content id gets a fresh entity at its paragraph."
+  (let* ((state (gdocs--single-tab-state (gdocs-test--image-state "Before\nAfter\n")))
+         (uploads '(("/charts/a.png" :content-id "s-blob-v1-IMAGE-new"
+                     :pixel-width 160 :pixel-height 80)))
+         (local "Before\n#+gdocs_inline_object: image new 120x60 content-id=s-blob-v1-IMAGE-new\nAfter\n")
+         (plan (plist-get (gdocs--tab-push-plan "d" state local uploads) :plan))
+         (entity (car (gdocs-test--commands-of plan "ae"))))
+    (should (equal (alist-get 's (car (gdocs-test--commands-of plan "is"))) "*\n"))
+    (should (equal (alist-get 'epm entity)
+                   '((ee_eo (eo_type . 0) (eo_ml . 9) (eo_mr . 9) (eo_mt . 9) (eo_mb . 9)
+                            (i_cid . "s-blob-v1-IMAGE-new") (i_src . "")
+                            (i_wth . 120.0) (i_ht . 60.0)))))
+    (should (equal (car (gdocs-test--commands-of plan "te"))
+                   `((ty . "te") (id . ,(alist-get 'id entity)) (spi . 8))))
+    (should (equal (plist-get plan :created-ids) (list (alist-get 'id entity))))
+    ;; Without the upload, the content id is unknown and the push refused.
+    (let ((err (should-error (gdocs--tab-push-plan "d" state local) :type 'user-error)))
+      (should (string-match-p "link a PNG or JPEG file" (error-message-string err))))))
+
+(ert-deftest gdocs-test-uploaded-image-replaces-an-image ()
+  "A link in place of an image's placeholder deletes it and creates the new one."
+  (let* ((directory (make-temp-file "gdocs-images-" t))
+         (_ (gdocs-test--image-file "b.png" 120 90 directory))
+         (state (gdocs--single-tab-state
+                 (gdocs-test--image-state "Before\n*\n\nAfter\n"
+                                          '(("kix.old" "s-blob-v1-IMAGE-old" 8)))))
+         (remote (cdar (gdocs--remote-tab-bodies state "d")))
+         (local (replace-regexp-in-string "^#\\+gdocs_inline_object:.*$" "[[file:b.png]]"
+                                          remote t t))
+         (links (gdocs--local-image-links local directory))
+         (uploads `((,(expand-file-name "b.png" directory) :content-id "s-blob-v1-IMAGE-b"
+                     :pixel-width 120 :pixel-height 90)))
+         (planned (gdocs--body-with-images local links uploads state))
+         (plan (plist-get (gdocs--tab-push-plan "d" state planned uploads) :plan))
+         (entity (car (gdocs-test--commands-of plan "ae"))))
+    (should (equal planned
+                   (concat "Before\n#+gdocs_inline_object: image new 90x67.5"
+                           " content-id=s-blob-v1-IMAGE-b\n\nAfter\n")))
+    (should (equal (seq-take (plist-get plan :commands) 3)
+                   '(((ty . "de") (id . "kix.old") (et . "inline"))
+                     ((ty . "ds") (si . 8) (ei . 8))
+                     ((ty . "is") (ibi . 8) (s . "*")))))
+    (should (equal (alist-get 'i_cid (alist-get 'ee_eo (alist-get 'epm entity)))
+                   "s-blob-v1-IMAGE-b"))
+    (should (equal (plist-get plan :removed-ids) '("kix.old")))
+    (should (equal (plist-get plan :expect-ids) (list (alist-get 'id entity))))))
+
+(ert-deftest gdocs-test-blank-line-after-an-image-stays-a-paragraph ()
+  "The empty paragraph after an image reads back, so an edit keeps it."
+  (let* ((state (gdocs--single-tab-state
+                 (gdocs-test--image-state "Before\n*\n\nAfter\n"
+                                          '(("kix.a" "s-blob-v1-IMAGE-a" 8)))))
+         (remote (cdar (gdocs--remote-tab-bodies state "d"))))
+    (should (equal (mapcar (lambda (paragraph) (plist-get paragraph :kind))
+                           (gdocs-dm-paragraphs (gdocs-dm-from-org remote)))
+                   '(:para :inline-object :blank :para)))
+    (should (equal (plist-get (plist-get (gdocs--tab-push-plan
+                                          "d" state (string-replace "After" "After!" remote))
+                                         :plan)
+                              :commands)
+                   '(((ty . "is") (ibi . 16) (s . "!")))))
+    ;; A title keyword's empty paragraphs read back the same way.
+    (should (equal (mapcar (lambda (paragraph) (plist-get paragraph :kind))
+                           (gdocs-dm-paragraphs (gdocs-dm-from-org "#+title: T\n\n\nText\n")))
+                   '(:title :blank :para)))))
+
+(ert-deftest gdocs-test-publish-discloses-image-links ()
+  "A publication sends an image link as a link, and says so."
+  (should (member "an image link is published as a link; only gdocs-push-remotely uploads images"
+                  (gdocs-dm-lossy (gdocs-dm-from-org "Intro\n[[file:/charts/a.png]]\n"))))
+  (should-not (gdocs-dm-lossy (gdocs-dm-from-org "Intro\n[[file:/charts/a.png][Chart]]\n"))))
+
+(defmacro gdocs-test--with-image-push (body &rest forms)
+  "Run FORMS in a synced buffer holding BODY, with a stubbed network.
+The remote document holds \"Before\\nAfter\\n\" at revision 17.  An image
+upload answers with the content id `s-blob-v1-IMAGE-new'; a save is
+acknowledged and the refetched document holds what it planned.  FORMS
+see `saves', the commands of each save, `uploads', the upload requests,
+`pulls', the pulls requested, and `warnings'."
+  (declare (indent 1))
+  `(let* ((gdocs--sync-mutex nil)
+          (gdocs-auth-function (lambda () '(("Cookie" . "synthetic"))))
+          (gdocs-test--upload-requests nil)
+          (state (gdocs-test--image-state "Before\nAfter\n"))
+          (saves nil) (pulls nil) (warnings nil))
+     (with-temp-buffer
+       (insert ":PROPERTIES:\n:GDOC_ID: d\n:GDOC_REVISION: 17\n:END:\n\n" ,body)
+       (org-mode)
+       (cl-letf (((symbol-function 'gdocs--fetch-edit-page-async)
+                  (lambda (_doc callback) (funcall callback state "" nil)))
+                 ((symbol-function 'gdocs--curl-async)
+                  (gdocs-test--upload-server
+                   '(((id . "s-blob-v1-IMAGE-new") (width . "160") (height . "80")))))
+                 ((symbol-function 'gdocs--save-request-async)
+                  (lambda (_doc _state commands callback)
+                    (push commands saves)
+                    (funcall callback '((metadata (serverRevision . 17))
+                                        (revisionRanges (18 18)))
+                             nil)))
+                 ((symbol-function 'gdocs--fetch-edit-state-async)
+                  (lambda (_doc callback)
+                    (let* ((entity (seq-find (lambda (command)
+                                               (equal (alist-get 'ty command) "ae"))
+                                             (car saves)))
+                           (body "Before\n*\nAfter\n"))
+                      (funcall callback
+                               (list :revision 18 :token "token" :ouid "ouid" :ot-body body
+                                     :ot-ops (list (gdocs-test--insert-op body) entity
+                                                   `((ty . "te") (id . ,(alist-get 'id entity))
+                                                     (spi . 8))))
+                               nil))))
+                 ((symbol-function 'run-at-time)
+                  (lambda (_time _repeat function &rest args) (apply function args)))
+                 ((symbol-function 'gdocs-pull-locally)
+                  (lambda (&rest args) (push args pulls)))
+                 ((symbol-function 'gdocs-log)
+                  (lambda (level format-string &rest args)
+                    (when (eq level 'warn)
+                      (push (apply #'format format-string args) warnings)))))
+         ,@forms))))
+
+(ert-deftest gdocs-test-push-uploads-an-image-then-inserts-it ()
+  "A push uploads a linked image, inserts it in place and pulls its id back."
+  (let ((file (gdocs-test--image-file "chart.png" 160 80)))
+    (gdocs-test--with-image-push (format "Before\n[[file:%s]]\nAfter\n" file)
+      (gdocs-push-remotely "d")
+      (should-not warnings)
+      (should (equal (mapcar (lambda (request) (plist-get request :method))
+                             (reverse gdocs-test--upload-requests))
+                     '("POST" "PUT")))
+      (should (length= saves 1))
+      (let ((entity (seq-find (lambda (command) (equal (alist-get 'ty command) "ae"))
+                              (car saves))))
+        (should (equal (alist-get 'ee_eo (alist-get 'epm entity))
+                       '((eo_type . 0) (eo_ml . 9) (eo_mr . 9) (eo_mt . 9) (eo_mb . 9)
+                         (i_cid . "s-blob-v1-IMAGE-new") (i_src . "")
+                         (i_wth . 120.0) (i_ht . 60.0)))))
+      (should (equal (org-entry-get (point-min) "GDOC_REVISION") "18"))
+      (should (equal pulls '(("d"))))
+      (should-not gdocs--sync-mutex))))
+
+(ert-deftest gdocs-test-refused-image-push-uploads-nothing ()
+  "A push that would be refused is refused before any upload."
+  (let ((file (gdocs-test--image-file "chart.png" 160 80)))
+    ;; A stale buffer.
+    (gdocs-test--with-image-push (format "Before\n[[file:%s]]\nAfter\n" file)
+      (setq state (plist-put state :revision 18))
+      (gdocs-push-remotely "d")
+      (should-not gdocs-test--upload-requests)
+      (should-not saves)
+      (should (string-match-p "remote rev 18 != local 17" (car warnings)))
+      (should-not gdocs--sync-mutex))
+    ;; A change the in-place plan refuses: content outside the tabs.
+    (gdocs-test--with-image-push (format "Before\n[[file:%s]]\nAfter\n" file)
+      (setq state (gdocs-test--tab-state-with-child 17 "Child body\n"))
+      (gdocs-push-remotely "d")
+      (should-not gdocs-test--upload-requests)
+      (should-not saves)
+      (should (string-match-p "tab count changed" (car warnings)))
+      (should-not gdocs--sync-mutex))
+    ;; A missing file, before any request.
+    (gdocs-test--with-image-push "Before\n[[file:/gdocs-test/missing.png]]\nAfter\n"
+      (should-error (gdocs-push-remotely "d") :type 'user-error)
+      (should-not gdocs-test--upload-requests)
+      (should-not gdocs--sync-mutex))))
 
 ;;; Optional integration category
 
