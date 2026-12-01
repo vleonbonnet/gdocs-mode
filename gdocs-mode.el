@@ -11338,12 +11338,25 @@ FILE and is skipped."
                     (cons (downcase (match-string 1 line)) (match-string 2 line))))
                 lines))))
 
+(defun gdocs--curl-header-status (file)
+  "Return the status code of the final response that curl dumped into FILE.
+It is the number on the last `HTTP/...' status line, or nil when FILE
+has none.  An interim response, such as `100 Continue', comes first."
+  (with-temp-buffer
+    (let ((coding-system-for-read 'utf-8))
+      (insert-file-contents file))
+    (goto-char (point-max))
+    (when (re-search-backward "^HTTP/[0-9.]+ \\([0-9]\\{3\\}\\)" nil t)
+      (string-to-number (match-string 1)))))
+
 (defun gdocs--curl-async (url method headers body callback
                               &optional body-file response-headers)
   "Run a curl request asynchronously.
 CALLBACK is called as (funcall CALLBACK RESP HTTP-CODE ERR).
 RESP is the response body (utf-8 string) or nil. HTTP-CODE is the integer
-status code parsed from `-w %{http_code}', or nil. ERR is a short
+status code parsed from `-w %{http_code}', or nil. The sentinel can run
+before that output is read, so the status line of the dumped headers
+stands in for it, see `gdocs--curl-header-status'. ERR is a short
 human-readable string on curl-side failure, otherwise nil. Caller decides
 how to interpret HTTP-CODE (e.g. 550 is a /save throttle, not a hard error).
 
@@ -11383,8 +11396,8 @@ response headers, see `gdocs--curl-response-headers'."
                     (setq body-temp
                           (make-temp-file "gdocs-req-" nil ".bin")))
                   (setq resp-file (make-temp-file "gdocs-resp-" nil ".bin"))
-                  (when response-headers
-                    (setq header-file (make-temp-file "gdocs-headers-" nil ".txt")))
+                  ;; Always dumped: the status line backs up `-w' when stdout arrives late.
+                  (setq header-file (make-temp-file "gdocs-headers-" nil ".txt"))
                   (setq stdout-buf
                         (generate-new-buffer " *gdocs-curl-out*")
                         args
@@ -11439,8 +11452,12 @@ response headers, see `gdocs--curl-response-headers'."
                                            (insert-file-contents resp-file))
                                          (setq response (buffer-string))))
                                      (when (and header-file (file-exists-p header-file))
-                                       (setq header-alist
-                                             (gdocs--curl-response-headers header-file))))
+                                       (unless http-code
+                                         (setq http-code
+                                               (gdocs--curl-header-status header-file)))
+                                       (when response-headers
+                                         (setq header-alist
+                                               (gdocs--curl-response-headers header-file)))))
                                    (deliver response http-code err header-alist))
                                (error
                                 (deliver nil nil

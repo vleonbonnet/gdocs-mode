@@ -333,6 +333,55 @@
     (should-not (file-exists-p response-file))
     (should-not (buffer-live-p stdout-buffer))))
 
+(ert-deftest gdocs-test-curl-header-status-reads-final-status-line ()
+  "The status comes from the last status line of a curl header dump."
+  (let ((file (make-temp-file "gdocs-test-headers-")))
+    (unwind-protect
+        (progn
+          (with-temp-file file
+            (insert "HTTP/1.1 100 Continue\r\n\r\n"
+                    "HTTP/2 302\r\nlocation: https://example.invalid/d/x/edit\r\n\r\n"))
+          (should (= (gdocs--curl-header-status file) 302))
+          (with-temp-file file (insert "HTTP/2 200\r\ncontent-type: text/html\r\n\r\n"))
+          (should (= (gdocs--curl-header-status file) 200))
+          (with-temp-file file (insert ""))
+          (should-not (gdocs--curl-header-status file)))
+      (delete-file file))))
+
+(ert-deftest gdocs-test-async-curl-status-survives-late-stdout ()
+  "A sentinel that runs before curl's stdout is read still gets the status.
+On Nov 30 2026 a document create reported \"HTTP nil\" with the editor page
+as its body: stdout was empty when the sentinel ran."
+  (let (process-args sentinel stdout-buffer callback-code callback-response
+                     (callback-count 0))
+    (cl-letf (((symbol-function 'make-process)
+               (lambda (&rest args)
+                 (setq process-args args
+                       sentinel (plist-get args :sentinel)
+                       stdout-buffer (plist-get args :buffer))
+                 'synthetic-process))
+              ((symbol-function 'gdocs--curl-async)
+               gdocs-test--production-curl-async)
+              ((symbol-function 'process-status) (lambda (_proc) 'exit))
+              ((symbol-function 'process-exit-status) (lambda (_proc) 0)))
+      (gdocs--curl-async
+       "https://example.invalid/create" "GET" nil nil
+       (lambda (response code _err)
+         (cl-incf callback-count)
+         (setq callback-code code callback-response response)))
+      (let* ((command (plist-get process-args :command))
+             (response-file (nth (1+ (seq-position command "-o" #'equal)) command))
+             (header-file (nth (1+ (seq-position command "-D" #'equal)) command)))
+        (with-temp-file response-file (insert "<!DOCTYPE html>editor"))
+        (with-temp-file header-file (insert "HTTP/2 200\r\ncontent-type: text/html\r\n\r\n"))
+        ;; stdout-buffer stays empty: the `-w' output has not arrived yet.
+        (funcall sentinel 'synthetic-process "finished")
+        (should-not (file-exists-p header-file))))
+    (should (= callback-count 1))
+    (should (eql callback-code 200))
+    (should (equal callback-response "<!DOCTYPE html>editor"))
+    (should-not (buffer-live-p stdout-buffer))))
+
 (ert-deftest gdocs-test-pull-timeout-releases-owner-without-metadata-update ()
   "A pull timeout completes once, releases its owner, and preserves metadata."
   (let ((gdocs--sync-mutex nil)
