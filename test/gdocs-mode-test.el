@@ -1799,22 +1799,433 @@ records and its resolved state."
     (gdocs-test--one-tab-state (concat "Intro\n" (car table) "\nTail") (cdr table))))
 
 (ert-deftest gdocs-test-tab-edits-table-cells-in-place ()
-  "Cell text changes in place; a changed table structure replaces the table."
+  "Cell text changes in place; a new row is inserted into the table."
   (let ((state (gdocs-test--table-state)))
     (should (equal (plist-get (gdocs-test--state-plan state "| A | B |" "| A | Bee |")
                               :commands)
                    '(((ty . "is") (ibi . 14) (s . "ee")))))
-    (let ((plan (gdocs-test--state-plan state "| A | B |" "| A | B |\n| C | D |")))
-      (should (equal (alist-get 's (car (gdocs-test--commands-of plan "is")))
-                     (concat (string gdocs--ot-table-open gdocs--ot-row-end
-                                     gdocs--ot-cell-end)
-                             "A\n" (string gdocs--ot-cell-end) "B\n"
-                             (string gdocs--ot-row-end gdocs--ot-cell-end)
-                             "C\n" (string gdocs--ot-cell-end) "D\n"
-                             (string gdocs--ot-table-close) "\n")))
-      (should (gdocs-test--commands-of plan "as" "tbl"))
-      (should (equal (car (last (plist-get plan :commands)))
-                     '((ty . "ds") (si . 7) (ei . 15)))))))
+    (let* ((plan (gdocs-test--state-plan state "| A | B |" "| A | B |\n| C | D |"))
+           (commands (plist-get plan :commands)))
+      (should (length= commands 1))
+      (should (equal (alist-get 'ty (car commands)) "mlti"))
+      (should (equal (aref (alist-get 'mts (car commands)) 0)
+                     `((ty . "is") (ibi . 15)
+                       (s . ,(concat (string gdocs--ot-row-end gdocs--ot-cell-end) "C\n"
+                                     (string gdocs--ot-cell-end) "D\n")))))
+      (should-not (gdocs-test--mlti-commands plan "ds"))
+      (should-not (gdocs-test--mlti-commands plan "as" "tbl")))))
+
+(defconst gdocs-test--table-cell-padding
+  '((cell_pt . 4.5) (cell_pt_i . :json-false) (cell_pb . 4.5) (cell_pb_i . :json-false)
+    (cell_pl . 4.5) (cell_pl_i . :json-false) (cell_pr . 4.5) (cell_pr_i . :json-false))
+  "A cell style as the Docs editor writes it: a padding of 4.5 points.")
+
+(defconst gdocs-test--table-header-background
+  '((cell_bgc2 (clr_type . 0) (hclr_color . "#ffe599")) (cell_bgc2_i . :json-false))
+  "The style of a header cell with a yellow background.")
+
+(defconst gdocs-test--table-paragraph
+  '((ps_ls . 1.0) (ps_ls_i . :json-false) (ps_sa . 0) (ps_sa_i . :json-false))
+  "The paragraph style the Docs editor gives the paragraph of a table cell.")
+
+(defconst gdocs-test--styled-table-rows
+  '(("A1" "B1" "C1") ("A2" "B2" "C2") ("A3" "B3" "C3"))
+  "The cells of the table of `gdocs-test--styled-table-state'.")
+
+(defun gdocs-test--styled-table-ops (body &optional cell-style)
+  "Return the operations that style the table in BODY as the Docs editor does.
+Every cell has `gdocs-test--table-cell-padding' and CELL-STYLE, and its
+paragraph `gdocs-test--table-paragraph'.  The first row is a pinned
+header whose cells have a yellow background, the second row has a
+minimum height and the first column a fixed width."
+  (let ((ops nil) (row 0) (in-table nil))
+    (dotimes (k (length body))
+      (let ((char (aref body k)) (at (1+ k)))
+        (cond
+         ((= char gdocs--ot-table-open)
+          (setq in-table t)
+          (push `((ty . "as") (st . "tbl") (si . ,at) (ei . ,at)
+                  (sm (tbls_cols (cv (op . "set")
+                                     (opValue ((col_wv . 108.0) (col_wt . 0))
+                                              ((col_wv . 0.0) (col_wt . 1))
+                                              ((col_wv . 0.0) (col_wt . 1)))))
+                      (tbls_tblid . "table.styled")))
+                ops))
+         ((= char gdocs--ot-table-close) (setq in-table nil))
+         ((= char gdocs--ot-row-end)
+          (cl-incf row)
+          (pcase row
+            (1 (push `((ty . "as") (st . "row") (si . ,at) (ei . ,at) (sm (row_th . t))) ops))
+            (2 (push `((ty . "as") (st . "row") (si . ,at) (ei . ,at) (sm (row_mh . 36.0)))
+                     ops))))
+         ((= char gdocs--ot-cell-end)
+          (push `((ty . "as") (st . "cell") (si . ,at) (ei . ,at)
+                  (sm . ,(append gdocs-test--table-cell-padding
+                                 (and (= row 1) gdocs-test--table-header-background)
+                                 cell-style)))
+                ops))
+         ((and in-table (= char ?\n))
+          (push `((ty . "as") (st . "paragraph") (si . ,at) (ei . ,at)
+                  (sm . ,gdocs-test--table-paragraph))
+                ops)))))
+    (nreverse ops)))
+
+(defun gdocs-test--styled-table-body ()
+  "Return the text of the tab of `gdocs-test--styled-table-state'."
+  (concat "Intro\n" (gdocs-test--table-body gdocs-test--styled-table-rows) "\nTail"))
+
+(defun gdocs-test--styled-table-state (&optional cell-style extra-ops)
+  "Return a state whose tab holds `gdocs-test--styled-table-rows'.
+The table is between two paragraphs and styled by
+`gdocs-test--styled-table-ops' with CELL-STYLE; EXTRA-OPS follow."
+  (let ((body (gdocs-test--styled-table-body)))
+    (gdocs-test--one-tab-state body (append (gdocs-test--styled-table-ops body cell-style)
+                                            extra-ops))))
+
+(defun gdocs-test--org-table (rows)
+  "Return the Org table of ROWS, lists of cell texts."
+  (mapconcat (lambda (row) (concat "| " (string-join row " | ") " |")) rows "\n"))
+
+(defun gdocs-test--styled-table-plan (rows &optional state)
+  "Plan the push that makes the table of STATE hold ROWS.
+STATE is `gdocs-test--styled-table-state' by default."
+  (gdocs-test--state-plan (or state (gdocs-test--styled-table-state))
+                          (gdocs-test--org-table gdocs-test--styled-table-rows)
+                          (gdocs-test--org-table rows)))
+
+(defun gdocs-test--apply-commands (body commands)
+  "Return BODY after the insertions and deletions of COMMANDS.
+The commands of an `mlti' group apply in order."
+  (dolist (command commands body)
+    (pcase (alist-get 'ty command)
+      ("mlti" (setq body (gdocs-test--apply-commands body (append (alist-get 'mts command) nil))))
+      ("is" (let ((at (1- (alist-get 'ibi command))))
+              (setq body (concat (substring body 0 at) (alist-get 's command)
+                                 (substring body at)))))
+      ("ds" (setq body (concat (substring body 0 (1- (alist-get 'si command)))
+                               (substring body (alist-get 'ei command))))))))
+
+(defun gdocs-test--mlti-commands (plan &optional type style)
+  "Return the commands of PLAN's `mlti' groups of TYPE, and of STYLE."
+  (seq-filter (lambda (command)
+                (and (or (null type) (equal (alist-get 'ty command) type))
+                     (or (null style) (equal (alist-get 'st command) style))))
+              (mapcan (lambda (command)
+                        (and (equal (alist-get 'ty command) "mlti")
+                             (append (alist-get 'mts command) nil)))
+                      (plist-get plan :commands))))
+
+(defun gdocs-test--styles-of (plan type style)
+  "Return (POSITION SM) for PLAN's group commands of TYPE and STYLE.
+Each SM is sorted by key, so styles compare whatever order their keys
+come in; see `gdocs-test--sorted-style'."
+  (mapcar (lambda (command)
+            (list (alist-get 'si command) (gdocs-test--sorted-style (alist-get 'sm command))))
+          (gdocs-test--mlti-commands plan type style)))
+
+(defun gdocs-test--sorted-style (sm)
+  "Return style SM sorted by key."
+  (sort sm :key (lambda (entry) (symbol-name (car entry)))))
+
+(ert-deftest gdocs-test-table-row-deletion-deletes-the-row ()
+  "A deleted row is one deletion of its marker and cells, as the editor does.
+The cell styles of the table do not block it, and nothing else changes."
+  (let* ((plan (gdocs-test--styled-table-plan '(("A1" "B1" "C1") ("A3" "B3" "C3"))))
+         (commands (plist-get plan :commands)))
+    ;; Row 2 runs from its marker at 21 to the newline of C2 at 33.
+    (should (equal commands '(((ty . "mlti") (mts . [((ty . "ds") (si . 21) (ei . 33))])))))
+    (should (equal (gdocs-test--apply-commands (gdocs-test--styled-table-body) commands)
+                   (concat "Intro\n" (gdocs-test--table-body '(("A1" "B1" "C1") ("A3" "B3" "C3")))
+                           "\nTail")))))
+
+(ert-deftest gdocs-test-table-row-insertion-copies-the-row-above ()
+  "A new row copies the styles of the row above it, as the editor's Insert row below."
+  (let* ((plan (gdocs-test--styled-table-plan
+                '(("A1" "B1" "C1") ("A2" "B2" "C2") ("N1" "N2" "N3") ("A3" "B3" "C3"))))
+         (inserted (car (gdocs-test--mlti-commands plan "is"))))
+    ;; It goes at the marker of row 3, at 34.
+    (should (equal inserted
+                   `((ty . "is") (ibi . 34)
+                     (s . ,(concat (string gdocs--ot-row-end)
+                                   (mapconcat (lambda (text)
+                                                (concat (string gdocs--ot-cell-end) text "\n"))
+                                              '("N1" "N2" "N3") ""))))))
+    (should (equal (gdocs-test--styles-of plan "as" "row")
+                   '((34 ((row_mh . 36.0))))))
+    (should (equal (gdocs-test--styles-of plan "as" "cell")
+                   (mapcar (lambda (at)
+                             (list at (gdocs-test--sorted-style gdocs-test--table-cell-padding)))
+                           '(35 39 43))))
+    (should (equal (gdocs-test--styles-of plan "as" "paragraph")
+                   (mapcar (lambda (at)
+                             (list at (gdocs-test--sorted-style gdocs-test--table-paragraph)))
+                           '(38 42 46))))
+    (should (equal (gdocs-test--apply-commands (gdocs-test--styled-table-body)
+                                               (plist-get plan :commands))
+                   (concat "Intro\n"
+                           (gdocs-test--table-body '(("A1" "B1" "C1") ("A2" "B2" "C2")
+                                                     ("N1" "N2" "N3") ("A3" "B3" "C3")))
+                           "\nTail")))))
+
+(ert-deftest gdocs-test-table-first-row-copies-the-header ()
+  "A new first row copies the first row, as the editor's Insert row above."
+  (let ((plan (gdocs-test--styled-table-plan
+               '(("H1" "H2" "H3") ("A1" "B1" "C1") ("A2" "B2" "C2") ("A3" "B3" "C3")))))
+    (should (equal (alist-get 'ibi (car (gdocs-test--mlti-commands plan "is"))) 8))
+    (should (equal (gdocs-test--styles-of plan "as" "row")
+                   '((8 ((row_th . t))))))
+    (should (equal (gdocs-test--styles-of plan "as" "cell")
+                   (mapcar (lambda (at)
+                             (list at (gdocs-test--sorted-style
+                                       (append gdocs-test--table-cell-padding
+                                               gdocs-test--table-header-background))))
+                           '(9 13 17))))))
+
+(ert-deftest gdocs-test-table-column-deletion-deletes-each-cell ()
+  "A deleted column is a deletion in each row and a column list deletion."
+  (let ((plan (gdocs-test--styled-table-plan '(("A1" "C1") ("A2" "C2") ("A3" "C3")))))
+    (should (equal (plist-get plan :commands)
+                   '(((ty . "mlti")
+                      (mts . [((ty . "ds") (si . 39) (ei . 42))
+                              ((ty . "ds") (si . 26) (ei . 29))
+                              ((ty . "ds") (si . 13) (ei . 16))
+                              ((ty . "as") (st . "tbl") (si . 7) (ei . 7)
+                               (sm (tbls_cols (cv (op . "delete") (opIndex . 1)))))])))))
+    (should (equal (gdocs-test--apply-commands (gdocs-test--styled-table-body)
+                                               (plist-get plan :commands))
+                   (concat "Intro\n" (gdocs-test--table-body '(("A1" "C1") ("A2" "C2") ("A3" "C3")))
+                           "\nTail")))
+    (should (equal (plist-get (nth 1 (plist-get plan :expect)) :cols) 2))))
+
+(ert-deftest gdocs-test-table-column-insertion-copies-the-column-on-its-left ()
+  "A new column copies the cells and the width of the column on its left."
+  (let* ((rows '(("A1" "X1" "B1" "C1") ("A2" "X2" "B2" "C2") ("A3" "X3" "B3" "C3")))
+         (plan (gdocs-test--styled-table-plan rows))
+         (tbl (gdocs-test--mlti-commands plan "as" "tbl")))
+    ;; Each cell goes at the marker of the B cell of its row.
+    (should (equal (mapcar (lambda (command) (alist-get 'ibi command))
+                           (gdocs-test--mlti-commands plan "is"))
+                   '(39 26 13)))
+    (should (equal (mapcar #'cadr (gdocs-test--styles-of plan "as" "cell"))
+                   (mapcar #'gdocs-test--sorted-style
+                           (list gdocs-test--table-cell-padding gdocs-test--table-cell-padding
+                                 (append gdocs-test--table-cell-padding
+                                         gdocs-test--table-header-background)))))
+    (should (length= tbl 2))
+    (should (equal (alist-get 'op (alist-get 'cv (alist-get 'tbls_cols (alist-get 'sm (car tbl)))))
+                   "insert"))
+    (should (equal (alist-get 'cv (alist-get 'tbls_cols (alist-get 'sm (cadr tbl))))
+                   '((op . "reference") (opIndex . 1) (opValue (col_wv . 108.0) (col_wt . 0)))))
+    (should (equal (gdocs-test--apply-commands (gdocs-test--styled-table-body)
+                                               (plist-get plan :commands))
+                   (concat "Intro\n" (gdocs-test--table-body rows) "\nTail")))))
+
+(ert-deftest gdocs-test-table-group-is-saved-as-the-editor-sends-it ()
+  "A table group is saved as one `mlti' whose commands are in the tab's namespace.
+An inserted column's empty properties are an empty JSON object."
+  (let* ((state (gdocs--state-for-tab
+                 (gdocs--parse-edit-state-html (gdocs-test--tab-html))
+                 "t.child"))
+         (gdocs-auth-function (lambda () '(("Cookie" . "synthetic"))))
+         (gdocs--session-sid "synthetic-sid")
+         (gdocs--session-req-id 1)
+         (plan (gdocs-test--styled-table-plan
+                '(("A1" "X1" "B1" "C1") ("A2" "X2" "B2" "C2") ("A3" "X3" "B3" "C3"))))
+         form)
+    (cl-letf (((symbol-function 'gdocs--session-next-reqid) (lambda () 2))
+              ((symbol-function 'gdocs--curl-async)
+               (lambda (_url _method _headers body callback)
+                 (setq form (url-unhex-string body))
+                 (funcall callback
+                          ")]}'\n{\"revisionRanges\":[[8,8]],\"metadata\":{\"serverRevision\":8}}"
+                          200 nil))))
+      (gdocs--save-request-async
+       "synthetic" (plist-put state :ot-body (gdocs-test--styled-table-body))
+       (plist-get plan :commands)
+       (lambda (_response err) (should-not err))))
+    (should (string-search "\"commands\":[{\"ty\":\"mlti\",\"mts\":[{\"ty\":\"nm\"" form))
+    (should (string-search "\"cv\":{\"op\":\"insert\",\"opIndex\":1,\"opValue\":{}}" form))))
+
+(ert-deftest gdocs-test-table-shape-and-text-change-in-one-push ()
+  "Rows, columns and cell text change together in one group.
+The saved tab reads back as the plan predicts, columns included."
+  (dolist (rows '((("A1" "C1") ("A3" "C3 edited"))
+                  (("A1" "C1" "D1") ("A2" "C2" "D2") ("A3" "C3" "D3"))
+                  (("X0" "Y0" "Z0") ("A1" "B1" "C1") ("A3" "B3" "C3") ("A4" "B4" "C4"))
+                  (("B1" "A1") ("B2" "A2") ("B3" "A3"))
+                  (("A1") ("A2"))
+                  (("P" "Q" "R" "S") ("T" "U" "V" "W"))))
+    (let* ((plan (gdocs-test--styled-table-plan rows))
+           (body (gdocs-test--apply-commands (gdocs-test--styled-table-body)
+                                             (plist-get plan :commands)))
+           (saved (lambda (columns)
+                    (gdocs-test--one-tab-state
+                     body (list `((ty . "as") (st . "tbl") (si . 7) (ei . 7)
+                                  (sm (tbls_cols (cv (op . "set")
+                                                     (opValue . ,(make-list columns nil))))))))))
+           (width (length (car rows))))
+      (should (length= (plist-get plan :commands) 1))
+      (should (equal body (concat "Intro\n" (gdocs-test--table-body rows) "\nTail")))
+      (should (gdocs--tab-prediction-matches-p (plist-get plan :expect)
+                                               (funcall saved width) "t.work" "d"))
+      (unless (= width 3)
+        (should-not (gdocs--tab-prediction-matches-p (plist-get plan :expect)
+                                                     (funcall saved 3) "t.work" "d"))))))
+
+(ert-deftest gdocs-test-table-with-merged-cells-keeps-its-shape ()
+  "A table with merged cells keeps its rows and columns; its text can change."
+  (let ((state (gdocs-test--styled-table-state '((cell_rs . 2) (cell_cs . 1)))))
+    (should (equal (gdocs-test--state-plan state "A2" "A2 edited")
+                   (gdocs-test--state-plan (gdocs-test--styled-table-state) "A2" "A2 edited")))
+    (let ((err (should-error (gdocs-test--styled-table-plan
+                              '(("A1" "B1" "C1") ("A3" "B3" "C3")) state)
+                             :type 'user-error)))
+      (should (string-match-p "starting \"A1\" has merged cells" (cadr err))))))
+
+(ert-deftest gdocs-test-table-that-does-not-read-back-is-refused ()
+  "A table whose Org view does not read back is not replaced but refused."
+  (let* ((body (concat "Intro\n"
+                       (gdocs-test--table-body (list (list "A1" (concat "B" (gdocs-test--table-body '(("in")))))))
+                       "\nTail"))
+         (state (gdocs-test--one-tab-state body))
+         (shown (car (gdocs--render-tab-tree (plist-get state :tabs) 7 "d")))
+         (line (seq-find (lambda (line) (string-prefix-p "| A1" line)) (split-string shown "\n")))
+         (err (should-error (gdocs--tab-push-plan
+                             "d" state (string-replace line (concat line "\n| A2 | B2 |") shown))
+                            :type 'user-error)))
+    (should (string-match-p "table starting \"A1\" does not read back" (cadr err)))))
+
+(ert-deftest gdocs-test-table-styled-whole-table-can-be-deleted ()
+  "Removing a styled table deletes it whole: its cell styles go with it."
+  (let* ((state (gdocs-test--styled-table-state))
+         (plan (gdocs-test--state-plan
+                state (concat (gdocs-test--org-table gdocs-test--styled-table-rows) "\n") "")))
+    (should (equal (gdocs-test--apply-commands (gdocs-test--styled-table-body)
+                                               (plist-get plan :commands))
+                   "Intro\n\nTail"))))
+
+(ert-deftest gdocs-test-table-styles-are-kept-in-place-but-block-a-rewrite ()
+  "Row and cell styles are table constructs: kept in place, lost by a full rewrite."
+  (let* ((body (gdocs-test--styled-table-body))
+         (ops (cons (gdocs-test--insert-op body) (gdocs-test--styled-table-ops body)))
+         (reports (plist-get (gdocs--decode-capability-analysis ops body) :unsupported))
+         (styles (seq-filter (lambda (report)
+                               (member (plist-get report :feature-type) '("table-row" "table-cell")))
+                             reports)))
+    (should (length= styles 11))
+    (should (seq-every-p (lambda (report)
+                           (and (eq (plist-get report :kind) :unsupported-paragraph)
+                                (plist-get report :preserve-untouched)
+                                (not (plist-get report :refuse-push))))
+                         styles))
+    (should-not (seq-find (lambda (report) (eq (plist-get report :kind) :unknown-feature))
+                          reports))
+    (should-error (gdocs--push-preflight (list :revision 7 :ot-body body :ot-ops ops)
+                                         "Changed\n" '(:kind :full-replace))
+                  :type 'user-error)
+    ;; An unknown cell key, or a cell style off its marker, is not understood.
+    (dolist (op (list '((ty . "as") (st . "cell") (si . 9) (ei . 9) (sm (cell_new . 1)))
+                      '((ty . "as") (st . "cell") (si . 10) (ei . 10) (sm (cell_pt . 1.0)))))
+      (should (seq-find (lambda (report) (eq (plist-get report :kind) :unknown-feature))
+                        (plist-get (gdocs--decode-capability-analysis
+                                    (append ops (list op)) body)
+                                   :unsupported))))))
+
+(ert-deftest gdocs-test-table-edit-check-refuses-broken-structure ()
+  "An edit that would break a table's rows or cells is refused."
+  (let* ((cells (vconcat (gdocs--table-cells
+                          (list :kind :table
+                                :rows (list (list (list (gdocs-dm-make-run "A"))
+                                                  (list (gdocs-dm-make-run "B"))))))))
+         (table (vector (list :start 1 :cells cells :class '(:table))))
+         (marker (list gdocs--ot-cell-end nil nil gdocs--structural-cell))
+         (newline (list ?\n nil nil gdocs--structural-cell)))
+    ;; Text in a cell, a whole cell, and a whole row pass.
+    (should-not (gdocs--check-table-edit '(:index 0 :offset 3 :delete 1 :insert [(?x nil nil nil)])
+                                         table))
+    (should-not (gdocs--check-table-edit '(:index 0 :offset 5 :delete 3 :insert []) table))
+    (should-not (gdocs--check-table-edit '(:index 0 :offset 1 :delete 7 :insert []) table))
+    (should-not (gdocs--check-table-edit (list :index 0 :offset 8 :delete 0
+                                               :insert (vector marker newline))
+                                         table))
+    ;; Half a cell, text between cells, and a cell outside a row do not.
+    (dolist (edit (list '(:index 0 :offset 4 :delete 2 :insert [])
+                        '(:index 0 :offset 5 :delete 0 :insert [(?x nil nil nil)])
+                        (list :index 0 :offset 1 :delete 0 :insert (vector marker newline))))
+      (should-error (gdocs--check-table-edit edit table) :type 'user-error))))
+
+(ert-deftest gdocs-test-table-column-list-follows-editor-changes ()
+  "A table's column count follows the column changes the Docs editor saves."
+  (let ((ops '(((ty . "as") (st . "tbl") (si . 1) (ei . 1)
+                (sm (tbls_cols (cv (op . "set") (opValue ((col_wt . 1)) ((col_wt . 1)))))
+                    (tbls_tblid . "table.one")))
+               ((ty . "as") (st . "tbl") (si . 1) (ei . 1)
+                (sm (tbls_cols (cv (op . "insert") (opIndex . 1)))))
+               ((ty . "as") (st . "tbl") (si . 1) (ei . 1)
+                (sm (tbls_cols (cv (op . "reference") (opIndex . 1)
+                                   (opValue (col_wt . 0) (col_wv . 108)))))))))
+    (should (equal (alist-get 1 (gdocs--decode-table-attrs ops))
+                   '(:table-id "table.one" :cols 3)))
+    (should (equal (gdocs--table-columns ops 1)
+                   '(((col_wt . 1)) ((col_wv . 108) (col_wt . 0)) ((col_wt . 1)))))
+    (should (equal (alist-get 1 (gdocs--decode-table-attrs
+                                 (append ops '(((ty . "as") (st . "tbl") (si . 1) (ei . 1)
+                                                (sm (tbls_cols (cv (op . "delete")
+                                                                   (opIndex . 0)))))))))
+                   '(:table-id "table.one" :cols 2)))))
+
+(ert-deftest gdocs-test-table-without-its-first-column-is-the-same-table ()
+  "A table that lost its first column still pairs with the old table."
+  (let ((old (car (gdocs-dm-paragraphs
+                   (gdocs-dm-from-org (gdocs-test--org-table gdocs-test--styled-table-rows)))))
+        (new (car (gdocs-dm-paragraphs
+                   (gdocs-dm-from-org (gdocs-test--org-table '(("B1" "C1") ("B2" "C2") ("B3" "C3"))))))))
+    (should (gdocs--paragraphs-similar-p old new))
+    (should-not (gdocs--paragraphs-similar-p
+                 old (car (gdocs-dm-paragraphs (gdocs-dm-from-org "| X | Y |\n| Z | W |")))))))
+
+(ert-deftest gdocs-test-table-groups-go-in-the-tab-namespace ()
+  "Each command of an `mlti' group goes in the tab's namespace, as the editor sends it.
+Positions in a group are converted to UTF-16 in order."
+  (let* ((group '(((ty . "mlti") (mts . [((ty . "is") (ibi . 3) (s . "😀"))
+                                         ((ty . "ds") (si . 5) (ei . 5))]))))
+         (sent (gdocs--tab-commands group (list :tab-id "t.two" :ot-body "a😀bcd"))))
+    (should (equal sent
+                   '(((ty . "mlti")
+                      (mts . [((ty . "nm") (nmr . ["ksm" "t.two"])
+                               (nmc (ty . "is") (ibi . 4) (s . "😀")))
+                              ((ty . "nm") (nmr . ["ksm" "t.two"])
+                               (nmc (ty . "ds") (si . 7) (ei . 7)))])))))
+    (let ((plain '(((ty . "mlti") (mts . [((ty . "ds") (si . 2) (ei . 2))])))))
+      (should (equal (gdocs--tab-commands plain (list :tab-id "t.0" :ot-body "abcd"))
+                     plain)))))
+
+(ert-deftest gdocs-test-refused-fallback-gives-the-in-place-reason ()
+  "When the fallback of a single-tab push is refused, the warning gives both reasons."
+  (let ((gdocs--sync-mutex t)
+        (warnings nil))
+    (cl-letf (((symbol-function 'gdocs--fetch-edit-page-async)
+               (lambda (_doc callback)
+                 (funcall callback
+                          (list :revision 7 :token "token" :ouid "ouid"
+                                :ot-body "remote\n"
+                                :ot-ops (list (gdocs-test--insert-op "remote\n")))
+                          "synthetic-html" nil)))
+              ((symbol-function 'gdocs--tab-push-async)
+               (lambda (_doc _buf _rev _body _state _owner fallback)
+                 (funcall fallback "in-place reason")))
+              ((symbol-function 'gdocs--push-single-tab-whole)
+               (lambda (_doc _buf _rev _body _state _html release)
+                 (funcall release "fallback reason")))
+              ((symbol-function 'gdocs-log)
+               (lambda (level format-string &rest args)
+                 (when (eq level 'warn)
+                   (push (apply #'format format-string args) warnings)))))
+      (gdocs--push-remotely-async-1 "synthetic-id" nil "7" "local" gdocs--sync-mutex))
+    (should (equal warnings
+                   (list (format "Push synthetic-id: in-place reason (the %s fallback failed too: fallback reason)"
+                                 gdocs-push-backend))))
+    (should-not gdocs--sync-mutex)))
 
 (ert-deftest gdocs-test-utf16-positions-convert-both-ways ()
   "Google counts positions in UTF-16 units; the package counts characters."

@@ -70,7 +70,7 @@ in Org opens it through `gdocs-mode` instead of the browser.
 
 ### Push backends
 
-A push edits the document in place, see [Usage](#usage). The backends below apply only when the in-place plan of a single-tab document is refused; the push then logs the reason. `gdocs-push-backend` defaults to `ot-encode`:
+A push edits the document in place, see [Usage](#usage). The backends below apply only when the in-place plan of a single-tab document is refused; the push then logs the reason. When the backend fails too, the warning gives both reasons, the in-place one first. `gdocs-push-backend` defaults to `ot-encode`:
 
 | Backend | Behavior |
 |---------|----------|
@@ -345,7 +345,8 @@ Paragraphs of any kind can be added or removed whole, at any place in the tab, i
 
 - A new paragraph is inserted at the start of the paragraph after it, which keeps that paragraph's formatting. It gets the default paragraph style, and a heading gets its level.
 - Org merges adjacent Google lists into one list, so a list item's Org level follows its indent: a list that Google indents like the second level of the list before it shows as nested under that list's item. A new list item copies the Google list, level and indent of the nearest item at its Org level, so it lines up with the items around it. An Org list that continues no Google list becomes a new Google list.
-- A table whose rows or columns change is replaced whole. Cell text edits stay in place.
+- Rows and columns of a table can be added and removed, as the Google Docs editor does it. A removed row or column is deleted with its cells, and the other cells, their styles, comments and column widths stay. A new row copies the row above it, or the first row when it comes first: its row height, header pinning, and cell padding, borders and background. A new column copies the nearest old column on its left, or on its right when it comes first, with its width. Cell text edits stay in place.
+- The rows and columns of a table with merged cells cannot change, because Org shows a merged cell as separate cells. Its cell text can change. A table whose Org view does not read back exactly, such as a table inside a cell, can only be changed in Google Docs. The push names the table by the text of its first cell.
 - Removing the last paragraphs of a tab leaves no empty paragraph at its end.
 - A heading that a link in the document points to shows its Google heading id in a drawer, `:GDOC_HEADING: h.example`. A new heading with that drawer gets the id, so links to a heading that was deleted and written again keep working. Adding the drawer to an existing heading gives it the id. An id that another heading of the tab has is refused.
 

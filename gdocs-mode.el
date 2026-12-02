@@ -1136,59 +1136,88 @@ unchanged when BODY holds no character outside the BMP."
                             (t (+ (aref map last) (- position last)))))))
               ops))))
 
+(defun gdocs--commands-astral-p (commands)
+  "Return non-nil when the text COMMANDS insert holds a non-BMP character.
+The commands of an `mlti' group count."
+  (seq-some (lambda (command)
+              (if (equal (alist-get 'ty command) "mlti")
+                  (gdocs--commands-astral-p (alist-get 'mts command))
+                (gdocs--has-astral-p (alist-get 's command))))
+            commands))
+
 (defun gdocs--commands-to-utf16 (commands body)
   "Return save COMMANDS with their character positions as UTF-16 positions.
 COMMANDS apply in order to BODY, the text they were planned against, so
 each command's positions are converted against the text as the commands
-before it left it."
+before it left it.  The commands of an `mlti' group apply in order too."
   (if (not (or (gdocs--has-astral-p body)
-               (cl-some (lambda (command) (gdocs--has-astral-p (alist-get 's command)))
-                        commands)))
+               (gdocs--commands-astral-p commands)))
       commands
     (let ((current body)
           (prefix nil))
-      (cl-flet* ((recount ()
-                   (setq prefix (make-vector (1+ (length current)) 0))
-                   (dotimes (index (length current))
-                     (aset prefix (1+ index)
-                           (+ (aref prefix index)
-                              (if (gdocs--astral-p (aref current index)) 1 0)))))
-                 (unit (position)
-                   (let ((before (min (max 0 (1- position)) (length current))))
-                     (+ position (aref prefix before))))
-                 (clip (position) (min (max 0 (1- position)) (length current))))
+      (cl-labels ((recount ()
+                    (setq prefix (make-vector (1+ (length current)) 0))
+                    (dotimes (index (length current))
+                      (aset prefix (1+ index)
+                            (+ (aref prefix index)
+                               (if (gdocs--astral-p (aref current index)) 1 0)))))
+                  (unit (position)
+                    (let ((before (min (max 0 (1- position)) (length current))))
+                      (+ position (aref prefix before))))
+                  (clip (position) (min (max 0 (1- position)) (length current)))
+                  (convert (command)
+                    (if (equal (alist-get 'ty command) "mlti")
+                        (mapcar (lambda (entry)
+                                  (if (eq (car-safe entry) 'mts)
+                                      (cons 'mts (vconcat (mapcar #'convert (cdr entry))))
+                                    entry))
+                                command)
+                      (let ((converted
+                             (mapcar (lambda (entry)
+                                       (pcase (car-safe entry)
+                                         ((or 'si 'ibi 'spi)
+                                          (if (integerp (cdr entry))
+                                              (cons (car entry) (unit (cdr entry)))
+                                            entry))
+                                         ('ei
+                                          (if (integerp (cdr entry))
+                                              (let ((end (cdr entry)))
+                                                (cons 'ei (+ (unit end)
+                                                             (if (and (<= 1 end (length current))
+                                                                      (gdocs--astral-p (aref current (1- end))))
+                                                                 1 0))))
+                                            entry))
+                                         (_ entry)))
+                                     command)))
+                        (pcase (alist-get 'ty command)
+                          ("is" (let ((at (clip (alist-get 'ibi command))))
+                                  (setq current (concat (substring current 0 at)
+                                                        (alist-get 's command)
+                                                        (substring current at)))
+                                  (recount)))
+                          ("ds" (setq current (concat (substring current 0 (clip (alist-get 'si command)))
+                                                      (substring current (min (alist-get 'ei command)
+                                                                              (length current)))))
+                           (recount)))
+                        converted))))
         (recount)
-        (mapcar
-         (lambda (command)
-           (let ((converted
-                  (mapcar (lambda (entry)
-                            (pcase (car-safe entry)
-                              ((or 'si 'ibi 'spi)
-                               (if (integerp (cdr entry))
-                                   (cons (car entry) (unit (cdr entry)))
-                                 entry))
-                              ('ei
-                               (if (integerp (cdr entry))
-                                   (let ((end (cdr entry)))
-                                     (cons 'ei (+ (unit end)
-                                                  (if (and (<= 1 end (length current))
-                                                           (gdocs--astral-p (aref current (1- end))))
-                                                      1 0))))
-                                 entry))
-                              (_ entry)))
-                          command)))
-             (pcase (alist-get 'ty command)
-               ("is" (let ((at (clip (alist-get 'ibi command))))
-                       (setq current (concat (substring current 0 at)
-                                             (alist-get 's command)
-                                             (substring current at)))
-                       (recount)))
-               ("ds" (setq current (concat (substring current 0 (clip (alist-get 'si command)))
-                                           (substring current (min (alist-get 'ei command)
-                                                                   (length current)))))
-                     (recount)))
-             converted))
-         commands)))))
+        (mapcar #'convert commands)))))
+
+(defun gdocs--tab-commands (commands state)
+  "Return save COMMANDS as they are sent for the tab of STATE.
+Their positions become UTF-16 positions, see `gdocs--commands-to-utf16'.
+The commands of a tab with a namespace go in it, see
+`gdocs--tab-namespaced-p'; the Docs editor puts each command of an
+`mlti' group in it, not the group."
+  (let ((tab-id (plist-get state :tab-id))
+        (commands (gdocs--commands-to-utf16 commands (or (plist-get state :ot-body) ""))))
+    (if (not (gdocs--tab-namespaced-p tab-id))
+        commands
+      (cl-labels ((wrap (command)
+                    (if (equal (alist-get 'ty command) "mlti")
+                        `((ty . "mlti") (mts . ,(vconcat (mapcar #'wrap (alist-get 'mts command)))))
+                      `((ty . "nm") (nmr . ["ksm" ,tab-id]) (nmc . ,command)))))
+        (mapcar #'wrap commands)))))
 
 (defun gdocs--tab-namespaced-p (tab-id)
   "Return non-nil when commands for TAB-ID go in the tab's namespace.
@@ -1867,6 +1896,8 @@ caller's `gdocs-auth-function' is used."
      ("paragraph" . :recognized)
      ("list" . :recognized)
      ("tbl" . :recognized)
+     ("row" . :recognized)
+     ("cell" . :recognized)
      ("doco_anchor" . :recognized-not-editable)
      ("document" . :document-settings)
      ("headings" . :document-settings)
@@ -1975,6 +2006,21 @@ emit them; only their ordinary defaults are therefore safe to normalize.")
 The table shape and canonical column defaults are emitted, but the Org model
 has no table-width or table-specific formatting representation.  Any
 non-canonical column value is consequently destructive on replacement.")
+
+(defconst gdocs--capability-table-row-keys
+  '(row_mh row_th row_cs row_tf row_tr row_ich)
+  "Keys of a table row style, an `as' operation of type \"row\".
+It sits on the row's marker.  `row_mh' is the row's minimum height and
+`row_th' pins it as a header row; the Docs editor copies the other keys
+from row to row as they are.")
+
+(defconst gdocs--capability-table-cell-keys
+  '(cell_pt cell_pb cell_pl cell_pr cell_bgc2 cell_va cell_cs cell_rs
+            cell_bt cell_bb cell_bl cell_br)
+  "Keys of a table cell style, an `as' operation of type \"cell\".
+It sits on the cell's marker: the padding at each side, the background
+color, the vertical alignment, the columns and rows a merged cell spans,
+and the border at each side.")
 
 (defconst gdocs--capability-supported-font-family-mappings
   '(("Arial" . :default)
@@ -2546,7 +2592,8 @@ are merged here too.  A binding left without a list id, as when a null
 
 Only table identity and column count have a model representation.  Column
 widths and nested table attributes are validated separately by
-`gdocs--scan-unsupported-capabilities' before a push is allowed."
+`gdocs--scan-unsupported-capabilities' before a push is allowed.  The
+operations on one table apply in order, see `gdocs--table-columns'."
   (let (out)
     (dolist (op ops)
       (when (and (equal (alist-get 'ty op) "as")
@@ -2554,15 +2601,47 @@ widths and nested table attributes are validated separately by
         (let* ((si (alist-get 'si op))
                (sm (alist-get 'sm op))
                (id (and (listp sm) (alist-get 'tbls_tblid sm)))
-               (cols (and (listp sm) (alist-get 'tbls_cols sm)))
-               (col-cv (and (listp cols) (alist-get 'cv cols)))
-               (col-vec (and (listp col-cv)
-                             (alist-get 'opValue col-cv)))
-               (ncols (if (or (listp col-vec) (vectorp col-vec))
-                          (length col-vec)
-                        0)))
-          (push (cons si (list :table-id id :cols ncols)) out))))
+               (old (alist-get si out)))
+          (setf (alist-get si out)
+                (list :table-id (or id (plist-get old :table-id))
+                      :cols (length (gdocs--table-columns-step
+                                     (make-list (or (plist-get old :cols) 0) nil)
+                                     sm)))))))
     out))
+
+(defun gdocs--table-columns-step (columns sm)
+  "Return the list COLUMNS of a table after a `tbl' style SM applies.
+The `tbls_cols' change in SM either sets the whole list or changes one
+column: the Docs editor inserts, deletes and updates (\"reference\") a
+column at `opIndex'.  An SM without one leaves COLUMNS as they are."
+  (let* ((change (and (listp sm) (alist-get 'cv (alist-get 'tbls_cols sm))))
+         (index (alist-get 'opIndex change))
+         (value (alist-get 'opValue change)))
+    (pcase (alist-get 'op change)
+      ("set" (and (or (listp value) (vectorp value)) (append value nil)))
+      ((and "insert" (guard (and (natnump index) (not (length< columns index)))))
+       (append (seq-take columns index)
+               (list (and (listp value) value))
+               (nthcdr index columns)))
+      ((and "delete" (guard (and (natnump index) (length> columns index))))
+       (append (seq-take columns index) (nthcdr (1+ index) columns)))
+      ((and "reference" (guard (and (natnump index) (length> columns index))))
+       (let ((column (copy-alist (nth index columns))))
+         (dolist (entry (and (listp value) value))
+           (setf (alist-get (car entry) column) (cdr entry)))
+         (append (seq-take columns index) (list column) (nthcdr (1+ index) columns))))
+      (_ columns))))
+
+(defun gdocs--table-columns (ops position)
+  "Return the column list of the table OPS open at OT POSITION.
+Each column is the alist of its properties, such as its width."
+  (let (columns)
+    (dolist (op ops)
+      (when (and (equal (alist-get 'ty op) "as")
+                 (equal (alist-get 'st op) "tbl")
+                 (eql (alist-get 'si op) position))
+        (setq columns (gdocs--table-columns-step columns (alist-get 'sm op)))))
+    columns))
 
 (defun gdocs--decode-list-defs (ops)
   "Collect ae list entity defs. Return alist (LIST-ID . NESTS) where
@@ -3932,6 +4011,35 @@ report. Inline image reports are produced by
                          :preserve-untouched t :refuse-push nil
                          :push-policy :allow-if-untouched)
                         reports)))
+               ;; A row or cell style holds no text: it stays on its
+               ;; marker, which an in-place edit deletes only with its
+               ;; whole row, cell or table.  A full replacement drops it.
+               ((member style '("row" "cell"))
+                (let ((marker (if (equal style "row")
+                                  gdocs--ot-row-end
+                                gdocs--ot-cell-end))
+                      (si (alist-get 'si op)))
+                  (if (or (gdocs--capability-unknown-style-keys
+                           sm (if (equal style "row")
+                                  gdocs--capability-table-row-keys
+                                gdocs--capability-table-cell-keys))
+                          (not (and (integerp si)
+                                    (eql si (alist-get 'ei op))
+                                    (<= 1 si (length (or body "")))
+                                    (= (aref body (1- si)) marker))))
+                      (push (gdocs--capability-report-for-op
+                             :unknown-feature
+                             "A remote table row or cell style is not understood or not on its marker."
+                             op :feature-type style
+                             :refuse-push t)
+                            reports)
+                    (push (gdocs--capability-report-for-op
+                           :unsupported-paragraph
+                           "A remote table row or cell style is not represented by the Org/OT model; an in-place edit keeps it on its row or cell."
+                           op :feature-type (format "table-%s" style)
+                           :preserve-untouched t :refuse-push nil
+                           :push-policy :allow-if-untouched)
+                          reports))))
                ((equal style "link")
                 (let ((action (gdocs--link-sm-action sm)))
                   (unless (or (memq (plist-get action :action) '(:set :clear))
@@ -7851,36 +7959,35 @@ what the plan does."
 (defun gdocs--paragraphs-similar-p (a b)
   "Return non-nil when paragraphs A and B look like one paragraph edited.
 They have the same structure and keep at least half of the longer text
-at their start and end."
+at their start and end.  Two tables are also similar when they share
+cells, see `gdocs--tables-share-cells-p', so a table whose first column
+was removed is still the same table."
   (and (equal (gdocs--paragraph-class a) (gdocs--paragraph-class b))
        (let ((x (gdocs--paragraph-cells a))
              (y (gdocs--paragraph-cells b)))
          (and x y
-              (let ((n (length x)) (m (length y)) (prefix 0) (suffix 0))
-                (while (and (< prefix n) (< prefix m)
-                            (gdocs--cell-text-equal-p (aref x prefix) (aref y prefix)))
-                  (cl-incf prefix))
-                (while (and (< suffix (- n prefix)) (< suffix (- m prefix))
-                            (gdocs--cell-text-equal-p (aref x (- n suffix 1))
-                                                      (aref y (- m suffix 1))))
-                  (cl-incf suffix))
-                (>= (* 2 (+ prefix suffix)) (max n m)))))))
+              (or (let ((n (length x)) (m (length y)) (prefix 0) (suffix 0))
+                    (while (and (< prefix n) (< prefix m)
+                                (gdocs--cell-text-equal-p (aref x prefix) (aref y prefix)))
+                      (cl-incf prefix))
+                    (while (and (< suffix (- n prefix)) (< suffix (- m prefix))
+                                (gdocs--cell-text-equal-p (aref x (- n suffix 1))
+                                                          (aref y (- m suffix 1))))
+                      (cl-incf suffix))
+                    (>= (* 2 (+ prefix suffix)) (max n m)))
+                  (and (eq (plist-get a :kind) :table)
+                       (gdocs--tables-share-cells-p a b)))))))
 
-(defun gdocs--paragraph-pairs (old new)
-  "Return the pairs (I . J) where NEW[J] is paragraph OLD[I] edited.
-OLD and NEW are vectors.  Similar paragraphs, see
-`gdocs--paragraphs-similar-p', anchor the pairing as a heaviest common
-subsequence, where an unchanged paragraph weighs more than a similar one:
-a paragraph is not rewritten into a similar new one when it also appears
-unchanged.  Between two anchors, as many old as new paragraphs with the
-same structures pair one to one: that is a rewrite, not a replacement.
-The pairs are in ascending order."
-  (let* ((n (length old)) (m (length new)) (width (1+ m))
+(defun gdocs--weighted-pairs (n m weight &optional pairable)
+  "Return the pairs (I . J) that match N old items with M new ones.
+WEIGHT, called with I and J, returns 0 when old item I and new item J
+are unrelated, or a positive weight that says how related they are.
+Related items anchor the pairing as a heaviest common subsequence.
+Between two anchors, as many old as new items pair one to one when
+PAIRABLE, called with I and J, accepts each of these pairs; a nil
+PAIRABLE accepts all.  The pairs are in ascending order."
+  (let* ((width (1+ m))
          (table (make-vector (* (1+ n) width) 0))
-         (weight (lambda (x y)
-                   (cond ((gdocs--paragraph-equal-p (aref old x) (aref new y)) 3)
-                         ((gdocs--paragraphs-similar-p (aref old x) (aref new y)) 2)
-                         (t 0))))
          (weights (make-vector (* (1+ n) width) 0))
          (i 0) (j 0) anchors pairs (previous-i 0) (previous-j 0))
     (cl-loop for x from (1- n) downto 0
@@ -7907,15 +8014,34 @@ The pairs are in ascending order."
       (let ((old-gap (- (car anchor) previous-i))
             (new-gap (- (cdr anchor) previous-j)))
         (when (and (= old-gap new-gap)
-                   (cl-loop for k below old-gap
-                            always (equal (gdocs--paragraph-class (aref old (+ previous-i k)))
-                                          (gdocs--paragraph-class (aref new (+ previous-j k))))))
+                   (or (null pairable)
+                       (cl-loop for k below old-gap
+                                always (funcall pairable (+ previous-i k) (+ previous-j k)))))
           (dotimes (k old-gap)
             (push (cons (+ previous-i k) (+ previous-j k)) pairs))))
       (when (< (car anchor) n)
         (push anchor pairs))
       (setq previous-i (1+ (car anchor)) previous-j (1+ (cdr anchor))))
     (nreverse pairs)))
+
+(defun gdocs--paragraph-pairs (old new)
+  "Return the pairs (I . J) where NEW[J] is paragraph OLD[I] edited.
+OLD and NEW are vectors.  Similar paragraphs, see
+`gdocs--paragraphs-similar-p', anchor the pairing as a heaviest common
+subsequence, where an unchanged paragraph weighs more than a similar one:
+a paragraph is not rewritten into a similar new one when it also appears
+unchanged.  Between two anchors, as many old as new paragraphs with the
+same structures pair one to one: that is a rewrite, not a replacement.
+The pairs are in ascending order, see `gdocs--weighted-pairs'."
+  (gdocs--weighted-pairs
+   (length old) (length new)
+   (lambda (x y)
+     (cond ((gdocs--paragraph-equal-p (aref old x) (aref new y)) 3)
+           ((gdocs--paragraphs-similar-p (aref old x) (aref new y)) 2)
+           (t 0)))
+   (lambda (x y)
+     (equal (gdocs--paragraph-class (aref old x))
+            (gdocs--paragraph-class (aref new y))))))
 
 (defun gdocs--dropdown-cell-id (cell)
   "Return the entity id of CELL when it holds a dropdown chip, or nil."
@@ -7995,51 +8121,358 @@ decoded attributes, so new text keeps the look of the text around it."
              cell))))
      cells)))
 
+(defun gdocs--hunk-edits (index before-cells after-cells hunks entities lead decoded)
+  "Return the edits that turn the HUNKS of BEFORE-CELLS into AFTER-CELLS.
+HUNKS come from `gdocs--cells-diff', with offsets into both cell
+vectors.  INDEX, ENTITIES, LEAD and DECODED are as for
+`gdocs--paragraph-text-edits'.  The last edit comes first."
+  (let ((edits nil))
+    (dolist (hunk hunks)
+      (dolist (part (gdocs--hunk-parts hunk before-cells after-cells))
+        (let ((offset (+ (or lead 0) (nth 0 part))))
+          (if (eq (car (last part)) :update)
+              (push (gdocs--dropdown-update-edit
+                     index offset (aref before-cells (nth 0 part))
+                     (aref after-cells (nth 2 part)) entities)
+                    edits)
+            (push (list :index index :offset offset
+                        :delete (- (nth 1 part) (nth 0 part))
+                        :insert (vconcat (gdocs--created-cells
+                                          (let ((cells (append (seq-subseq after-cells (nth 2 part)
+                                                                           (nth 3 part))
+                                                               nil)))
+                                            (if decoded
+                                                (gdocs--real-attributes
+                                                 cells before-cells decoded (or lead 0)
+                                                 (nth 0 part) (nth 1 part))
+                                              cells))
+                                          entities)))
+                  edits)))))
+    edits))
+
 (defun gdocs--paragraph-text-edits (index before after entities &optional lead decoded)
   "Return the in-place edits that turn paragraph BEFORE into AFTER.
 INDEX is the paragraph's position among the decoded tab paragraphs and
 ENTITIES the document's entity table.  BEFORE's text starts LEAD cells
 into DECODED, the cells of the decoded paragraph, see
-`gdocs--cells-shown-offset' and `gdocs--real-attributes'.  Return
-`:restructure' when the edit changes a table's rows or cells: such a
-table is replaced whole."
-  (let* ((before-cells (gdocs--paragraph-cells before))
-         (after-cells (gdocs--paragraph-cells after))
-         (hunks (gdocs--cells-diff before-cells after-cells))
-         (structural (lambda (cells)
-                       (cl-some (lambda (cell) (eq (nth 3 cell) gdocs--structural-cell))
-                                cells)))
-         (edits nil))
-    (catch 'restructure
-      (dolist (hunk hunks)
-        (let ((removed (seq-subseq before-cells (nth 0 hunk) (nth 1 hunk)))
-              (added (seq-subseq after-cells (nth 2 hunk) (nth 3 hunk))))
-          (when (or (funcall structural removed) (funcall structural added))
-            (throw 'restructure :restructure))
-          (dolist (part (gdocs--hunk-parts hunk before-cells after-cells))
-            (let ((offset (+ (or lead 0) (nth 0 part))))
-              (if (eq (car (last part)) :update)
-                  (push (gdocs--dropdown-update-edit
-                         index offset (aref before-cells (nth 0 part))
-                         (aref after-cells (nth 2 part)) entities)
-                        edits)
-                (push (list :index index :offset offset
-                            :delete (- (nth 1 part) (nth 0 part))
-                            :insert (vconcat (gdocs--created-cells
-                                              (let ((cells (append (seq-subseq after-cells (nth 2 part)
-                                                                               (nth 3 part))
-                                                                   nil)))
-                                                (if decoded
-                                                    (gdocs--real-attributes
-                                                     cells before-cells decoded (or lead 0)
-                                                     (nth 0 part) (nth 1 part))
-                                                  cells))
-                                              entities)))
-                      edits))))))
+`gdocs--cells-shown-offset' and `gdocs--real-attributes'.  A table is
+edited cell by cell, and its rows and columns are added and deleted, see
+`gdocs--table-edits'."
+  (if (and (eq (plist-get before :kind) :table)
+           (eq (plist-get after :kind) :table))
+      (gdocs--table-edits index before after entities lead decoded)
+    (let* ((before-cells (gdocs--paragraph-cells before))
+           (after-cells (gdocs--paragraph-cells after))
+           (hunks (gdocs--cells-diff before-cells after-cells))
+           (edits (gdocs--hunk-edits index before-cells after-cells hunks
+                                     entities lead decoded)))
       (dolist (span (gdocs--cells-restyles before-cells after-cells hunks))
         (push (list :index index :offset (+ (or lead 0) (nth 0 span)) :length (nth 1 span)
                     :from (nth 2 span) :to (nth 3 span))
               edits))
+      edits)))
+
+(defun gdocs--structural-cell-p (cell char)
+  "Return non-nil when CELL is the table marker CHAR.
+With CHAR a newline, CELL is the newline that ends a table cell."
+  (and (eq (nth 3 cell) gdocs--structural-cell) (eql (car cell) char)))
+
+(defun gdocs--table-layout (cells)
+  "Return where the rows and cells of table CELLS are.
+CELLS is a vector from `gdocs--table-cells'.  The result is (ROWS
+. CLOSE).  ROWS is a vector with, for each row, (ROW . SPANS): ROW is
+the offset of the row's marker and SPANS a vector with, for each of its
+cells, (MARKER . NEWLINE), the offsets of the cell's marker and of the
+newline that ends the cell.  CLOSE is the offset of the table's closing
+marker."
+  (let ((rows nil) (spans nil) (marker nil) (close nil))
+    (cl-loop for k from 1 below (length cells)
+             for cell = (aref cells k)
+             until close
+             do (cond ((gdocs--structural-cell-p cell gdocs--ot-row-end)
+                       (when rows
+                         (setcdr (car rows) (vconcat (nreverse spans))))
+                       (push (list k) rows)
+                       (setq spans nil))
+                      ((gdocs--structural-cell-p cell gdocs--ot-cell-end)
+                       (setq marker k))
+                      ((gdocs--structural-cell-p cell ?\n)
+                       (push (cons marker k) spans))
+                      ((gdocs--structural-cell-p cell gdocs--ot-table-close)
+                       (when rows
+                         (setcdr (car rows) (vconcat (nreverse spans))))
+                       (setq close k))))
+    (cons (vconcat (nreverse rows)) close)))
+
+(defun gdocs--table-padded (table)
+  "Return TABLE with each row padded with empty cells to its widest row.
+Org shows a row with fewer cells with empty cells at its end."
+  (let ((width (apply #'max 1 (mapcar #'length (plist-get table :rows)))))
+    (plist-put (copy-sequence table) :rows
+               (mapcar (lambda (row) (append row (make-list (- width (length row)) nil)))
+                       (plist-get table :rows)))))
+
+(defun gdocs--cell-key (cells)
+  "Return the characters and objects of CELLS, a sequence, for comparison.
+The keys of two sequences are `equal' when they hold the same text and
+objects, see `gdocs--cell-text-equal-p'.  The key of no cells is nil."
+  (mapcar (lambda (cell) (cons (car cell) (nth 3 cell))) cells))
+
+(defun gdocs--shared-count (xs ys)
+  "Return how many non-nil elements of XS have an `equal' match in YS.
+Each element of YS matches at most once."
+  (let ((counts (make-hash-table :test #'equal))
+        (shared 0))
+    (dolist (y ys)
+      (when y
+        (puthash y (1+ (gethash y counts 0)) counts)))
+    (dolist (x xs)
+      (when (and x (> (gethash x counts 0) 0))
+        (puthash x (1- (gethash x counts)) counts)
+        (cl-incf shared)))
+    shared))
+
+(defun gdocs--table-texts (table)
+  "Return the keys of the text of TABLE's cells, see `gdocs--cell-key'."
+  (mapcan (lambda (row)
+            (mapcar (lambda (cell)
+                      (gdocs--cell-key (gdocs--runs-cells (gdocs--table-cell-runs cell))))
+                    row))
+          (plist-get table :rows)))
+
+(defun gdocs--tables-share-cells-p (a b)
+  "Return non-nil when tables A and B share the text of half their cells.
+Empty cells do not count, and the table with more text cells sets the
+half."
+  (let* ((x (gdocs--table-texts a))
+         (y (gdocs--table-texts b))
+         (shared (gdocs--shared-count x y)))
+    (and (> shared 0)
+         (>= (* 2 shared) (max (seq-count #'identity x) (seq-count #'identity y))))))
+
+(defun gdocs--table-label (table)
+  "Return the text of TABLE's first cell that has text, to name TABLE."
+  (truncate-string-to-width
+   (or (cl-loop for row in (plist-get table :rows)
+                thereis (cl-loop for cell in row
+                                 for text = (string-trim
+                                             (gdocs-dm-runs-text (gdocs--table-cell-runs cell)))
+                                 unless (string-empty-p text) return text))
+       "")
+   40 nil nil t))
+
+(defun gdocs--table-merged-p (ops body entry)
+  "Return non-nil when the table ENTRY locates has merged cells.
+ENTRY is the table's element of `gdocs--tab-paragraph-table' for the
+tab's OPS and BODY.  A merged cell spans more rows or columns than one,
+see `cell_rs' and `cell_cs'; the cells it covers keep their markers."
+  (let ((styles (gdocs--ot-style-vector ops (1+ (length body)) "cell")))
+    (cl-loop for cell across (plist-get entry :cells)
+             for position from (plist-get entry :start)
+             thereis (and (gdocs--structural-cell-p cell gdocs--ot-cell-end)
+                          (seq-some (lambda (key)
+                                      (let ((span (alist-get key (aref styles (1- position)))))
+                                        (and (numberp span) (> span 1))))
+                                    '(cell_rs cell_cs))))))
+
+(defun gdocs--table-edits (index before after entities lead decoded)
+  "Return the in-place edits that turn table BEFORE into table AFTER.
+INDEX, ENTITIES, LEAD and DECODED are as for
+`gdocs--paragraph-text-edits'.  Each row of AFTER is padded to the
+widest one, as Org shows it.
+
+Columns pair first, by the text their cells share, then rows, by the
+text of their cells in paired columns, see `gdocs--weighted-pairs'.  The
+cell of a paired row and a paired column is edited in place, character
+by character.  The table changes shape as the Docs editor changes it:
+
+- an old row without a pair is deleted whole, with its marker;
+- new rows are inserted whole at the marker of the next paired row, or
+  at the table's closing marker, and copy the row above them, or the
+  first row when they come first;
+- an old column without a pair is deleted cell by cell, in each paired
+  row;
+- new columns are inserted cell by cell, in each paired row, at the
+  marker of the cell of the next paired column, or at the end of the
+  row, and copy the nearest paired column on their left, or else on
+  their right;
+- the table's column list loses the deleted columns and gains the new
+  ones, with the width of the column each copies.
+
+An edit that changes the shape carries `:shape'.  An inserted row or
+cell copies the styles its `:sources' name, see
+`gdocs--table-insert-commands', and the column list changes with an
+edit with `:columns', see `gdocs--table-column-commands'.  When the
+shape changes, every edit of the table carries `:mlti' INDEX: the table
+changes in one group of operations, as the editor changes it."
+  (let* ((lead (or lead 0))
+         (old (gdocs--paragraph-cells before))
+         (new (gdocs--paragraph-cells (gdocs--table-padded after)))
+         (old-layout (gdocs--table-layout old))
+         (new-layout (gdocs--table-layout new))
+         (old-rows (car old-layout))
+         (new-rows (car new-layout))
+         (old-close (cdr old-layout))
+         (width (length (cdr (aref old-rows 0))))
+         (new-width (length (cdr (aref new-rows 0))))
+         (span (lambda (rows i a) (aref (cdr (aref rows i)) a)))
+         (keys (lambda (cells rows count columns)
+                 (vconcat (cl-loop for i below count
+                                   collect (vconcat
+                                            (cl-loop for a below columns
+                                                     collect (let ((s (funcall span rows i a)))
+                                                               (gdocs--cell-key
+                                                                (seq-subseq cells (1+ (car s))
+                                                                            (cdr s))))))))))
+         (old-keys (funcall keys old old-rows (length old-rows) width))
+         (new-keys (funcall keys new new-rows (length new-rows) new-width))
+         (column-pairs
+          (gdocs--weighted-pairs
+           width new-width
+           (lambda (a b)
+             (gdocs--shared-count (mapcar (lambda (row) (aref row a)) old-keys)
+                                  (mapcar (lambda (row) (aref row b)) new-keys)))))
+         (row-pairs
+          (gdocs--weighted-pairs
+           (length old-rows) (length new-rows)
+           (lambda (i j)
+             (let ((same 0) (filled 0) (all t))
+               (dolist (pair column-pairs)
+                 (let ((x (aref (aref old-keys i) (car pair)))
+                       (y (aref (aref new-keys j) (cdr pair))))
+                   (if (equal x y)
+                       (when x (cl-incf same))
+                     (setq all nil))
+                   (when (or x y) (cl-incf filled))))
+               (cond (all 3)
+                     ((and (> same 0) (>= (* 2 same) filled)) 2)
+                     (t 0))))))
+         (old-row-pair (make-vector (length old-rows) nil))
+         (new-row-pair (make-vector (length new-rows) nil))
+         (old-column-pair (make-vector width nil))
+         (new-column-pair (make-vector new-width nil))
+         (edits nil))
+    (unless (seq-every-p (lambda (row) (length= (cdr row) width)) old-rows)
+      (user-error "gdocs: Push refused: the rows of the table starting %S have different numbers of cells, so it can only be changed in Google Docs"
+                  (gdocs--table-label before)))
+    (dolist (pair row-pairs)
+      (aset old-row-pair (car pair) (cdr pair))
+      (aset new-row-pair (cdr pair) (car pair)))
+    (dolist (pair column-pairs)
+      (aset old-column-pair (car pair) (cdr pair))
+      (aset new-column-pair (cdr pair) (car pair)))
+    (cl-labels
+        ((row-end (i)
+           (if (length> old-rows (1+ i)) (car (aref old-rows (1+ i))) old-close))
+         (column-source (b)
+           (or (aref new-column-pair b)
+               (cl-loop for k downfrom (1- b) to 0 thereis (aref new-column-pair k))
+               (cl-loop for k from (1+ b) below new-width thereis (aref new-column-pair k))
+               (min b (1- width))))
+         (new-cell (r b source-row)
+           ;; The cells of new cell B of new row R, and its source.
+           (let ((s (funcall span new-rows r b))
+                 (from (funcall span old-rows source-row (column-source b))))
+             (cons (append (list (aref new (car s)))
+                           (gdocs--created-cells
+                            (append (seq-subseq new (1+ (car s)) (cdr s)) nil) entities)
+                           (list (aref new (cdr s))))
+                   (list :cell (+ lead (car from)) :newline (+ lead (cdr from))))))
+         (runs (pairs count)
+           ;; The runs (FIRST . END) of indices below COUNT without a pair.
+           (let ((k 0) result)
+             (while (< k count)
+               (if (aref pairs k)
+                   (cl-incf k)
+                 (let ((first k))
+                   (while (and (< k count) (null (aref pairs k)))
+                     (cl-incf k))
+                   (push (cons first k) result))))
+             (nreverse result))))
+      ;; Cells of paired rows and columns change character by character.
+      (dolist (row-pair row-pairs)
+        (dolist (column-pair column-pairs)
+          (let* ((from-span (funcall span old-rows (car row-pair) (car column-pair)))
+                 (to-span (funcall span new-rows (cdr row-pair) (cdr column-pair)))
+                 (from (1+ (car from-span)))
+                 (to (1+ (car to-span)))
+                 (x (seq-subseq old from (cdr from-span)))
+                 (y (seq-subseq new to (cdr to-span)))
+                 (hunks (gdocs--cells-diff x y)))
+            (setq edits
+                  (append (gdocs--hunk-edits
+                           index old new
+                           (mapcar (lambda (hunk)
+                                     (list (+ from (nth 0 hunk)) (+ from (nth 1 hunk))
+                                           (+ to (nth 2 hunk)) (+ to (nth 3 hunk))))
+                                   hunks)
+                           entities lead decoded)
+                          edits))
+            (dolist (restyle (gdocs--cells-restyles x y hunks))
+              (push (list :index index :offset (+ lead from (nth 0 restyle))
+                          :length (nth 1 restyle) :from (nth 2 restyle) :to (nth 3 restyle))
+                    edits)))))
+      ;; Old rows without a pair go whole.
+      (dolist (run (runs old-row-pair (length old-rows)))
+        (let ((start (car (aref old-rows (car run)))))
+          (push (list :index index :offset (+ lead start)
+                      :delete (- (row-end (1- (cdr run))) start) :insert []
+                      :shape t)
+                edits)))
+      ;; Old columns without a pair go cell by cell from the paired rows.
+      (dolist (row-pair row-pairs)
+        (dolist (run (runs old-column-pair width))
+          (let ((start (car (funcall span old-rows (car row-pair) (car run))))
+                (end (cdr (funcall span old-rows (car row-pair) (1- (cdr run))))))
+            (push (list :index index :offset (+ lead start)
+                        :delete (1+ (- end start)) :insert []
+                        :shape t)
+                  edits))))
+      ;; New rows come whole before the next paired row.
+      (dolist (run (runs new-row-pair (length new-rows)))
+        (let* ((next (and (length> new-rows (cdr run)) (aref new-row-pair (cdr run))))
+               (at (if next (car (aref old-rows next)) old-close))
+               (source (if next (max 0 (1- next)) (1- (length old-rows))))
+               cells sources)
+          (cl-loop for r from (car run) below (cdr run)
+                   do (push (list (aref new (car (aref new-rows r)))) cells)
+                   (push (list :row (+ lead (car (aref old-rows source)))) sources)
+                   (dotimes (b new-width)
+                     (let ((cell (new-cell r b source)))
+                       (push (car cell) cells)
+                       (push (cdr cell) sources))))
+          (push (list :index index :offset (+ lead at) :delete 0
+                      :insert (vconcat (apply #'append (nreverse cells)))
+                      :sources (nreverse sources) :shape t)
+                edits)))
+      ;; New columns come cell by cell into the paired rows.
+      (dolist (row-pair row-pairs)
+        (dolist (run (runs new-column-pair new-width))
+          (let* ((next (and (< (cdr run) new-width) (aref new-column-pair (cdr run))))
+                 (at (if next
+                         (car (funcall span old-rows (car row-pair) next))
+                       (row-end (car row-pair))))
+                 cells sources)
+            (cl-loop for b from (car run) below (cdr run)
+                     do (let ((cell (new-cell (cdr row-pair) b (car row-pair))))
+                          (push (car cell) cells)
+                          (push (cdr cell) sources)))
+            (push (list :index index :offset (+ lead at) :delete 0
+                        :insert (vconcat (apply #'append (nreverse cells)))
+                        :sources (nreverse sources) :shape t)
+                  edits))))
+      ;; The column list loses the old columns and gains the new ones.
+      (let ((steps (append
+                    (cl-loop for a downfrom (1- width) to 0
+                             unless (aref old-column-pair a) collect (list :delete a))
+                    (cl-loop for b below new-width
+                             unless (aref new-column-pair b)
+                             collect (list :insert b :like (column-source b))))))
+        (when steps
+          (push (list :index index :offset lead :columns steps :cols new-width :shape t)
+                edits))))
+    (if (seq-some (lambda (edit) (plist-get edit :shape)) edits)
+        (mapcar (lambda (edit) (append edit (list :mlti index))) edits)
       edits)))
 
 (defun gdocs--tab-surgical-edits (raw decoded shown new prefix old-count new-count ops body
@@ -8055,7 +8488,9 @@ character; a remote object it gains is created and one it loses is
 deleted.  A paragraph of any kind can be removed or added whole: it is
 deleted with its newline, or inserted with a newline at the start of the
 paragraph that follows it, which keeps that paragraph's formatting.  A
-table whose rows or cells change is replaced whole."
+table is edited cell by cell, and its rows and columns are added and
+deleted as the Docs editor does it, see `gdocs--table-edits'; a table
+with merged cells keeps its rows and columns."
   (let* ((entities (or entities (gdocs--doc-entities (list :ot-ops ops))))
          (table (gdocs--tab-paragraph-table raw body))
          (raw-indices (gdocs--raw-indices-for-norm raw decoded))
@@ -8114,7 +8549,11 @@ table whose rows or cells change is replaced whole."
                                           anchor before after entities located
                                           (plist-get entry :cells)))))
               (cond
-               ((and located (not (eq paragraph-edits :restructure)))
+               (located
+                (when (and (seq-some (lambda (edit) (plist-get edit :shape)) paragraph-edits)
+                           (gdocs--table-merged-p ops body entry))
+                  (user-error "gdocs: Push refused: the table starting %S has merged cells, so its rows and columns can only be changed in Google Docs; its cell text can be edited"
+                              (gdocs--table-label before)))
                 (setq edits (append paragraph-edits edits))
                 (when-let* ((id (gdocs--heading-id-change after (nth anchor raw) raw)))
                   (push (list :index anchor :heading-id id
@@ -8128,12 +8567,9 @@ table whose rows or cells change is replaced whole."
                               :offset (length (plist-get entry :cells)))
                         edits)))
                ((gdocs--paragraph-equal-p before after))
-               ((or located (eq (plist-get before :kind) :table))
-                ;; Replace the paragraph whole: remove it, and add the new
-                ;; one in front of the paragraph after it.
-                (remove-paragraphs anchor (funcall raw-at (1+ k)))
-                (setq added (append added (list after))
-                      anchor (funcall raw-at (1+ k))))
+               ((eq (plist-get before :kind) :table)
+                (user-error "gdocs: Push refused: the table starting %S does not read back exactly from its Org view, so it can only be changed in Google Docs"
+                            (gdocs--table-label before)))
                (t (user-error "gdocs: Push refused: the paragraph %S does not read back exactly from its Org view, so it can only be changed in Google Docs"
                               (truncate-string-to-width
                                (gdocs-dm-runs-text (plist-get before :runs)) 60 nil nil t))))))
@@ -8309,10 +8745,20 @@ An addition after the last paragraph starts one past the tab's text."
 (defun gdocs--surgical-edit-rank (edit)
   "Return the order of EDIT among edits at one position, lowest first.
 The characters at a position are restyled or replaced, and paragraphs
-removed from it, before paragraphs are added in front of it."
-  (cond ((or (plist-member edit :length) (plist-member edit :heading-id)
+removed from it, before paragraphs are added in front of it.  In a
+table, rows and cells are deleted first; then new rows are inserted,
+and new cells after them, so the cells come first and end the row
+before.  The column list of a table changes at its opening marker,
+before paragraphs are added in front of the table, see
+`gdocs--table-edits'."
+  (cond ((or (plist-member edit :columns)
+             (plist-member edit :length) (plist-member edit :heading-id)
              (plist-member edit :checked))
          0)
+        ((plist-get edit :sources)
+         (if (gdocs--structural-cell-p (aref (plist-get edit :insert) 0) gdocs--ot-row-end)
+             1.4
+           1.6))
         ((plist-member edit :offset) 1)
         ((plist-member edit :remove) 2)
         (t 3)))
@@ -8367,7 +8813,10 @@ save.  Entities left without an attachment are deleted, see
                         :text (gdocs--ot-style-vector ops size "text")
                         :link (gdocs--ot-style-vector ops size "link")
                         :paragraph (gdocs--ot-style-vector ops size "paragraph")
-                        :list (gdocs--ot-style-vector ops size "list")))
+                        :list (gdocs--ot-style-vector ops size "list")
+                        :row (gdocs--ot-style-vector ops size "row")
+                        :cell (gdocs--ot-style-vector ops size "cell")
+                        :ops ops))
          (through-end (seq-find (lambda (edit)
                                   (and (plist-member edit :remove)
                                        (>= (plist-get edit :remove) (length table))))
@@ -8399,65 +8848,83 @@ save.  Entities left without an attachment are deleted, see
                                         (gdocs--surgical-edit-rank b))))))))
          (commands nil)
          (ranges nil)
-         (created nil))
-    (dolist (edit ordered)
-      (let ((start (min (gdocs--surgical-edit-position edit table) size)))
-        (cond
-         ((plist-member edit :length)
-          (setq commands (append commands (gdocs--surgical-restyle-commands
-                                           edit table (plist-get context :text)
-                                           (plist-get context :list))))
-          (push (list :ot-start start :ot-end (+ start (plist-get edit :length) -1)
-                      :delete-count 0 :restyle t)
-                ranges))
-         ((plist-get edit :heading-id)
-          (setq commands (append commands
-                                 (list (gdocs--heading-id-command
-                                        start (plist-get edit :heading-id)))))
-          (push (list :ot-start start :ot-end start :delete-count 0 :restyle t) ranges))
-         ((plist-member edit :checked)
-          (setq commands (append commands
-                                 (list `((ty . "as") (st . "list") (si . ,start) (ei . ,start)
-                                         (sm (ls_c (c_cs . ,(if (plist-get edit :checked) 1 0))))))))
-          (push (list :ot-start start :ot-end start :delete-count 0 :restyle t) ranges))
-         ((plist-get edit :update)
-          (setq commands (append commands (list (plist-get edit :update))))
-          (push (list :ot-start start :ot-end start :delete-count 0 :restyle t) ranges))
-         ((plist-member edit :offset)
-          (let ((deleted (plist-get edit :delete)))
-            (when (length< body start)
-              (user-error "gdocs: Push refused: text cannot be added after the tab's final newline"))
-            (setq commands (append commands
-                                   (and (> deleted 0)
-                                        (gdocs--entity-deletions ops start (+ start deleted -1)))
-                                   (gdocs--surgical-replace-commands edit context)))
-            (setq created (append (gdocs--entity-commands (plist-get edit :insert) start)
-                                  created))
-            (push (list :ot-start start
-                        :ot-end (if (> deleted 0) (+ start deleted -1) start)
-                        :insert-at start :delete-count deleted)
-                  ranges)))
-         ((plist-member edit :add)
-          (let ((added (gdocs--surgical-add-commands edit context)))
-            (setq commands (append commands added))
-            (setq created (append (seq-filter (lambda (command)
-                                                (and (equal (alist-get 'ty command) "ae")
-                                                     (not (equal (alist-get 'et command) "list"))))
-                                              added)
-                                  created)))
-          (push (list :ot-start start :ot-end start :insert-at start :delete-count 0)
-                ranges))
-         (t
-          (let* ((removal (gdocs--surgical-remove-commands edit context))
-                 (deletion (car removal)))
-            (setq commands (append commands
-                                   (gdocs--entity-deletions ops (alist-get 'si deletion)
-                                                            (alist-get 'ei deletion))
-                                   removal))
-            (push (list :ot-start (alist-get 'si deletion) :ot-end (alist-get 'ei deletion)
-                        :insert-at (alist-get 'si deletion)
-                        :delete-count (- (alist-get 'ei deletion) (alist-get 'si deletion) -1))
-                  ranges))))))
+         (created nil)
+         (group nil)
+         (grouped nil))
+    (cl-flet ((flush ()
+                ;; The commands of one table that changes shape go in one
+                ;; `mlti', a group the editor saves as one change.
+                (when grouped
+                  (setq commands (append commands
+                                         (list `((ty . "mlti") (mts . ,(vconcat grouped)))))
+                        grouped nil))))
+      (dolist (edit ordered)
+        (let* ((start (min (gdocs--surgical-edit-position edit table) size))
+               (edit-commands
+                (cond
+                 ((plist-member edit :columns)
+                  (push (list :ot-start start :ot-end start :delete-count 0 :restyle t) ranges)
+                  (gdocs--table-column-commands edit context))
+                 ((plist-member edit :length)
+                  (push (list :ot-start start :ot-end (+ start (plist-get edit :length) -1)
+                              :delete-count 0 :restyle t)
+                        ranges)
+                  (gdocs--surgical-restyle-commands
+                   edit table (plist-get context :text) (plist-get context :list)))
+                 ((plist-get edit :heading-id)
+                  (push (list :ot-start start :ot-end start :delete-count 0 :restyle t) ranges)
+                  (list (gdocs--heading-id-command start (plist-get edit :heading-id))))
+                 ((plist-member edit :checked)
+                  (push (list :ot-start start :ot-end start :delete-count 0 :restyle t) ranges)
+                  (list `((ty . "as") (st . "list") (si . ,start) (ei . ,start)
+                          (sm (ls_c (c_cs . ,(if (plist-get edit :checked) 1 0)))))))
+                 ((plist-get edit :update)
+                  (push (list :ot-start start :ot-end start :delete-count 0 :restyle t) ranges)
+                  (list (plist-get edit :update)))
+                 ((plist-member edit :offset)
+                  (let ((deleted (plist-get edit :delete)))
+                    (when (length< body start)
+                      (user-error "gdocs: Push refused: text cannot be added after the tab's final newline"))
+                    (when (equal (plist-get (aref table (plist-get edit :index)) :class) '(:table))
+                      (gdocs--check-table-edit edit table))
+                    (setq created (append (gdocs--entity-commands (plist-get edit :insert) start)
+                                          created))
+                    (push (list :ot-start start
+                                :ot-end (if (> deleted 0) (+ start deleted -1) start)
+                                :insert-at start :delete-count deleted)
+                          ranges)
+                    (append (and (> deleted 0)
+                                 (gdocs--entity-deletions ops start (+ start deleted -1)))
+                            (if (plist-get edit :sources)
+                                (gdocs--table-insert-commands edit context)
+                              (gdocs--surgical-replace-commands edit context)))))
+                 ((plist-member edit :add)
+                  (let ((added (gdocs--surgical-add-commands edit context)))
+                    (setq created (append (seq-filter (lambda (command)
+                                                        (and (equal (alist-get 'ty command) "ae")
+                                                             (not (equal (alist-get 'et command) "list"))))
+                                                      added)
+                                          created))
+                    (push (list :ot-start start :ot-end start :insert-at start :delete-count 0)
+                          ranges)
+                    added))
+                 (t
+                  (let* ((removal (gdocs--surgical-remove-commands edit context))
+                         (deletion (car removal)))
+                    (push (list :ot-start (alist-get 'si deletion) :ot-end (alist-get 'ei deletion)
+                                :insert-at (alist-get 'si deletion)
+                                :delete-count (- (alist-get 'ei deletion) (alist-get 'si deletion) -1))
+                          ranges)
+                    (append (gdocs--entity-deletions ops (alist-get 'si deletion)
+                                                     (alist-get 'ei deletion))
+                            removal))))))
+          (unless (and group (eql group (plist-get edit :mlti)))
+            (flush))
+          (setq group (plist-get edit :mlti))
+          (if group
+              (setq grouped (append grouped edit-commands))
+            (setq commands (append commands edit-commands)))))
+      (flush))
     (let* ((ranges (nreverse ranges))
            (removed (gdocs--surgical-removed-ids ops ranges))
            (created-ids (seq-keep (lambda (command)
@@ -8513,6 +8980,7 @@ tab.  `gdocs--tab-prediction-matches-p' compares a fresh state with it."
         (added (make-hash-table))
         (heading-ids (make-hash-table))
         (checks (make-hash-table))
+        (columns (make-hash-table))
         (removed nil)
         (out nil))
     (dolist (edit edits)
@@ -8520,6 +8988,8 @@ tab.  `gdocs--tab-prediction-matches-p' compares a fresh state with it."
              (puthash (plist-get edit :index) (plist-get edit :heading-id) heading-ids))
             ((plist-member edit :checked)
              (puthash (plist-get edit :index) (if (plist-get edit :checked) :yes :no) checks))
+            ((plist-member edit :columns)
+             (puthash (plist-get edit :index) (plist-get edit :cols) columns))
             ((plist-member edit :add)
              (puthash (plist-get edit :index)
                       (append (gethash (plist-get edit :index) added)
@@ -8556,7 +9026,8 @@ tab.  `gdocs--tab-prediction-matches-p' compares a fresh state with it."
                                  (lambda (a b)
                                    (or (> (plist-get a :offset) (plist-get b :offset))
                                        (and (= (plist-get a :offset) (plist-get b :offset))
-                                            (plist-member a :length))))))
+                                            (< (gdocs--surgical-edit-rank a)
+                                               (gdocs--surgical-edit-rank b)))))))
                (let ((offset (plist-get edit :offset)))
                  (if (plist-member edit :length)
                      (cl-loop for cell in (nthcdr offset cells)
@@ -8574,6 +9045,8 @@ tab.  `gdocs--tab-prediction-matches-p' compares a fresh state with it."
              (append (list :class (gdocs--prediction-class paragraph) :cells cells)
                      (and (gethash index heading-ids)
                           (list :heading-id (gethash index heading-ids)))
+                     (and (gethash index columns)
+                          (list :cols (gethash index columns)))
                      (and (eq (plist-get paragraph :glyph) :checkbox)
                           (list :checked (if (gethash index checks)
                                              (eq (gethash index checks) :yes)
@@ -8585,8 +9058,9 @@ tab.  `gdocs--tab-prediction-matches-p' compares a fresh state with it."
 (defun gdocs--tab-prediction-matches-p (prediction state tab-id doc-id)
   "Return non-nil when TAB-ID of STATE decodes to PREDICTION.
 DOC-ID names the document.  Text, objects and Org-visible styles must
-match paragraph by paragraph, and so must the heading ids the plan gives
-and the state of checklist items."
+match paragraph by paragraph, and so must the heading ids the plan gives,
+the state of checklist items and the column count of a table whose
+columns changed."
   (let* ((scoped (gdocs--state-for-tab state tab-id))
          (raw (gdocs-dm-paragraphs
                (gdocs--tab-model
@@ -8602,6 +9076,8 @@ and the state of checklist items."
                      (equal (plist-get expected :heading-id) (plist-get paragraph :anchor)))
                  (or (not (plist-member expected :checked))
                      (eq (plist-get expected :checked) (and (plist-get paragraph :checked) t)))
+                 (or (not (plist-member expected :cols))
+                     (eql (plist-get expected :cols) (plist-get paragraph :cols)))
                  (equal (plist-get expected :cells)
                         (gdocs--prediction-cells (gdocs--paragraph-cells paragraph)))))
           raw prediction))))
@@ -9052,6 +9528,184 @@ defined once."
       (sm . ((tbls_cols . ((cv . ((op . "set")
                                   (opValue . ,(gdocs--emit-table-col-attrs columns))))))
              (tbls_tblid . ,(gdocs--gen-table-id)))))))
+
+(defun gdocs--table-part-kind (cells)
+  "Return what CELLS of a table are: `:rows', `:cells' or nil.
+They are whole rows when each is a row marker and whole cells, and whole
+cells when each is a cell marker, its text and the newline that ends
+it, see `gdocs--table-cells'."
+  (let ((kind (cond ((length= cells 0) nil)
+                    ((gdocs--structural-cell-p (elt cells 0) gdocs--ot-row-end) :rows)
+                    ((gdocs--structural-cell-p (elt cells 0) gdocs--ot-cell-end) :cells)))
+        (in-cell nil)
+        (row-cells 0))
+    (and kind
+         (cl-loop for cell being the elements of cells
+                  for k from 0
+                  always (cond
+                          ((gdocs--structural-cell-p cell gdocs--ot-row-end)
+                           (when (and (eq kind :rows) (not in-cell)
+                                      (or (= k 0) (> row-cells 0)))
+                             (setq row-cells 0)
+                             t))
+                          ((gdocs--structural-cell-p cell gdocs--ot-cell-end)
+                           (unless in-cell
+                             (setq in-cell t)))
+                          ((gdocs--structural-cell-p cell ?\n)
+                           (when in-cell
+                             (setq in-cell nil)
+                             (cl-incf row-cells)
+                             t))
+                          (t (and in-cell (not (eq (nth 3 cell) gdocs--structural-cell))))))
+         (not in-cell)
+         (> row-cells 0)
+         kind)))
+
+(defun gdocs--check-table-edit (edit table)
+  "Refuse in-place EDIT of a table unless the table stays whole.
+TABLE locates the tab's paragraphs, see `gdocs--tab-paragraph-table'.
+EDIT may change the text inside a cell.  Otherwise it deletes or
+inserts whole rows, at a row marker or at the closing marker, or whole
+cells, at the start of a cell or at the end of a row, see
+`gdocs--table-edits'."
+  (let* ((cells (plist-get (aref table (plist-get edit :index)) :cells))
+         (offset (plist-get edit :offset))
+         (end (+ offset (plist-get edit :delete)))
+         (deleted (seq-subseq cells offset end))
+         (inserted (plist-get edit :insert))
+         (structural (lambda (cell) (eq (nth 3 cell) gdocs--structural-cell)))
+         (marker-at (lambda (k &rest chars)
+                      (and (< -1 k (length cells))
+                           (seq-some (lambda (char) (gdocs--structural-cell-p (aref cells k) char))
+                                     chars)))))
+    (unless
+        (cond
+         ((not (or (seq-some structural deleted) (seq-some structural inserted)))
+          ;; Text inside a cell follows the cell's marker or its text.
+          (and (> offset 0)
+               (or (not (funcall structural (aref cells (1- offset))))
+                   (funcall marker-at (1- offset) gdocs--ot-cell-end))))
+         ((length> inserted 0)
+          (and (= end offset)
+               (pcase (gdocs--table-part-kind inserted)
+                 (:rows (funcall marker-at offset gdocs--ot-row-end gdocs--ot-table-close))
+                 (:cells (and (funcall marker-at (1- offset) gdocs--ot-row-end ?\n)
+                              (funcall marker-at offset gdocs--ot-cell-end gdocs--ot-row-end
+                                       gdocs--ot-table-close))))))
+         (t
+          (pcase (gdocs--table-part-kind deleted)
+            (:rows (funcall marker-at end gdocs--ot-row-end gdocs--ot-table-close))
+            (:cells (funcall marker-at end gdocs--ot-cell-end gdocs--ot-row-end
+                             gdocs--ot-table-close)))))
+      (user-error "gdocs: Push refused: an edit would break the rows or cells of a table"))))
+
+(defun gdocs--table-insert-commands (edit context)
+  "Return the commands of EDIT, which inserts whole table rows or cells.
+CONTEXT is the plist `gdocs--tab-surgical-commands' builds.  EDIT's
+`:insert' holds whole rows, each its marker and its cells, or whole
+cells, each its marker, its text and the newline that ends it.  Its
+`:sources' name, for each marker in order, the row (:row ROW) or the
+cell (:cell MARKER :newline NEWLINE) that the new one copies, by their
+offsets in the table, see `gdocs--table-edits'.
+
+The commands are those the Docs editor sends when it inserts a row or a
+column.  A new row or cell takes its source's style, when the source has
+one.  The paragraphs of a new cell take the paragraph style of its
+source's last paragraph, and its marker and newline the text style of
+that paragraph's newline.  Its text has the Org-visible styles and link
+it has in Org, and the rest of the style of the nearest text that looks
+the same, in its source first."
+  (let* ((table (plist-get context :table))
+         (index (plist-get edit :index))
+         (start (plist-get (aref table index) :start))
+         (offset (plist-get edit :offset))
+         (position (+ start offset))
+         (inserted (plist-get edit :insert))
+         (inherited (gdocs--style-at context :text (1- position)))
+         (inherited-link (gdocs--sm-link-url (gdocs--style-at context :link (1- position))))
+         (sources (plist-get edit :sources))
+         (commands (list `((ty . "is") (ibi . ,position)
+                           (s . ,(concat (mapcar #'car inserted))))))
+         (k 0))
+    (dolist (command (gdocs--entity-commands inserted position))
+      (push command commands))
+    (cl-flet ((style (type from to sm)
+                (when sm
+                  (push `((ty . "as") (st . ,type) (si . ,from) (ei . ,to) (sm . ,sm))
+                        commands))))
+      (while (length> inserted k)
+        (let ((source (pop sources))
+              (at (+ position k)))
+          (if (gdocs--structural-cell-p (aref inserted k) gdocs--ot-row-end)
+              (progn
+                (style "text" at at (gdocs--copied-sm inherited nil))
+                (when inherited-link
+                  (style "link" at at (gdocs--link-sm nil)))
+                (style "row" at at (gdocs--style-at context :row (+ start (plist-get source :row))))
+                (cl-incf k))
+            (let* ((end (cl-loop for e from (1+ k) below (length inserted)
+                                 when (gdocs--structural-cell-p (aref inserted e) ?\n) return e))
+                   (newline (+ position end))
+                   (marker (plist-get source :cell))
+                   (source-newline (+ start (plist-get source :newline)))
+                   (base (gdocs--copied-sm inherited
+                                           (gdocs--style-at context :text source-newline)))
+                   (paragraph (gdocs--style-at context :paragraph source-newline)))
+              (style "cell" at at (gdocs--style-at context :cell (+ start marker)))
+              (dolist (point (list at newline))
+                (style "text" point point base)
+                (when inherited-link
+                  (style "link" point point (gdocs--link-sm nil))))
+              (cl-loop for e from (1+ k) to end
+                       when (eql (car (aref inserted e)) ?\n)
+                       do (style "paragraph" (+ position e) (+ position e)
+                                 (and paragraph (gdocs--copied-paragraph-sm nil paragraph))))
+              (dolist (run (gdocs--cell-runs (seq-subseq inserted (1+ k) end)))
+                (let* ((attributes (nth 2 run))
+                       (from (+ at 1 (nth 0 run)))
+                       (to (+ from (nth 1 run) -1))
+                       (source-at (or (gdocs--style-source-in
+                                       table index (number-sequence (1+ marker)
+                                                                    (1- (plist-get source :newline)))
+                                       attributes #'gdocs--attributes-similar-p)
+                                      (and (gdocs--attributes-similar-p attributes '(nil))
+                                           source-newline)
+                                      (gdocs--style-source table index offset offset attributes))))
+                  (style "text" from to
+                         (gdocs--copied-text-sm inherited
+                                                (gdocs--style-at context :text source-at)
+                                                (car attributes)))
+                  (unless (equal (cdr attributes) inherited-link)
+                    (style "link" from to (gdocs--link-sm (cdr attributes))))))
+              (setq k (1+ end)))))))
+    (nreverse commands)))
+
+(defun gdocs--table-column-commands (edit context)
+  "Return the commands of EDIT, which changes the column list of a table.
+CONTEXT is the plist `gdocs--tab-surgical-commands' builds.  EDIT's
+`:columns' are steps applied in order to the table's `tbls_cols' list,
+as the Docs editor sends them: (:delete K) deletes column K, and
+\(:insert K :like A) inserts an empty column at K, then gives it the
+width of old column A."
+  (let* ((position (+ (plist-get (aref (plist-get context :table) (plist-get edit :index))
+                                 :start)
+                      (plist-get edit :offset)))
+         (columns (gdocs--table-columns (plist-get context :ops) position)))
+    (mapcan
+     (lambda (step)
+       (mapcar (lambda (change)
+                 `((ty . "as") (st . "tbl") (si . ,position) (ei . ,position)
+                   (sm (tbls_cols (cv . ,change)))))
+               (pcase step
+                 (`(:delete ,k) (list `((op . "delete") (opIndex . ,k))))
+                 (`(:insert ,k :like ,a)
+                  (let ((width (seq-filter (lambda (entry) (memq (car-safe entry) '(col_wt col_wv)))
+                                           (nth a columns))))
+                    (cons `((op . "insert") (opIndex . ,k) (opValue . ,(make-hash-table)))
+                          (and width
+                               (list `((op . "reference") (opIndex . ,k)
+                                       (opValue . ,width))))))))))
+     (plist-get edit :columns))))
 
 (defun gdocs--heading-id-command (newline id)
   "Return the command that gives the heading ending at NEWLINE the id ID.
@@ -11257,14 +11911,7 @@ of OT ops (alists). Returns parsed JSON response (XSSI-stripped)."
                               (or (plist-get state :tab-id) gdocs-docs-tab))))
          (url (format "https://docs.google.com/document/u/0/d/%s/save?%s"
                       doc-id qs))
-         (commands (gdocs--commands-to-utf16
-                    commands (or (plist-get state :ot-body) "")))
-         (commands (if (gdocs--tab-namespaced-p (plist-get state :tab-id))
-                       (mapcar (lambda (op)
-                                 `((ty . "nm")
-                                   (nmr . ["ksm" ,(plist-get state :tab-id)])
-                                   (nmc . ,op))) commands)
-                     commands))
+         (commands (gdocs--tab-commands commands state))
          (bundles (json-encode
                    (vector
                     `((commands . ,(vconcat commands))
@@ -12614,14 +13261,7 @@ On curl error, ERR is a string."
                               (or (plist-get state :tab-id) gdocs-docs-tab))))
          (url (format "https://docs.google.com/document/u/0/d/%s/save?%s"
                       doc-id qs))
-         (commands (gdocs--commands-to-utf16
-                    commands (or (plist-get state :ot-body) "")))
-         (commands (if (gdocs--tab-namespaced-p (plist-get state :tab-id))
-                       (mapcar (lambda (op)
-                                 `((ty . "nm")
-                                   (nmr . ["ksm" ,(plist-get state :tab-id)])
-                                   (nmc . ,op))) commands)
-                     commands))
+         (commands (gdocs--tab-commands commands state))
          (bundles (json-encode
                    (vector
                     `((commands . ,(vconcat commands))
@@ -14712,8 +15352,14 @@ first, see `gdocs--push-with-images'."
               (lambda (reason)
                 (gdocs-log 'info "Push %s: in-place edit refused (%s); using %s"
                            doc-id reason gdocs-push-backend)
-                (gdocs--push-single-tab-whole doc-id buf local-rev local-body
-                                              state html release)))))))))))
+                (gdocs--push-single-tab-whole
+                 doc-id buf local-rev local-body state html
+                 ;; A refused fallback hides why the in-place edit was
+                 ;; refused, the reason to act on, so both are given.
+                 (lambda (err)
+                   (funcall release
+                            (and err (format "%s (the %s fallback failed too: %s)"
+                                             reason gdocs-push-backend err)))))))))))))))
 
 (defun gdocs--push-single-tab-whole (doc-id buf local-rev local-body state html release)
   "Push LOCAL-BODY of BUF to single-tab DOC-ID with `gdocs-push-backend'.
