@@ -1114,6 +1114,48 @@ paragraph must not take the final newline: it would not read back."
          '((ty . "as") (st . "paragraph") (si . 10) (ei . 14)
            (sm (ps_il . 36.0) (ps_il_i . :json-false))))))
 
+(defun gdocs-test--pasted-bullets-state ()
+  "Return a state whose tab ends with a list pasted from HTML: disc bullets."
+  (gdocs-test--one-tab-state
+   "Intro\nOne\nTwo\n"
+   (list `((ty . "ae") (et . "list") (id . "kix.paste")
+           (epm (le_nb . ,(cl-loop for n from 0 to 8
+                                   collect (cons (intern (format "nl_%d" n))
+                                                 `((b_gt . ,(nth (mod n 3) '(0 1 2)))
+                                                   (b_gs . "") (b_gf . "")))))))
+         '((ty . "as") (st . "list") (si . 10) (ei . 10) (sm (ls_id . "kix.paste") (ls_nest . 0)))
+         '((ty . "as") (st . "list") (si . 14) (ei . 14) (sm (ls_id . "kix.paste") (ls_nest . 0))))))
+
+(ert-deftest gdocs-test-pasted-bullets-pull-and-edit-as-bullets ()
+  "Pasted disc bullets show as `-' items; an edit or a new item keeps their list."
+  (let* ((state (gdocs-test--pasted-bullets-state))
+         (rendered (car (gdocs--render-tab-tree (plist-get state :tabs) 7 "d"))))
+    (should (string-match-p "^Intro\n- One\n- Two\n" (substring rendered (string-search "Intro" rendered))))
+    (should (equal (plist-get (gdocs-test--state-plan state "- One\n" "- One more\n") :commands)
+                   '(((ty . "is") (ibi . 10) (s . " more")))))
+    (let ((plan (gdocs-test--state-plan state "- Two\n" "- Two\n- Three\n")))
+      (should (equal (car (plist-get plan :commands)) '((ty . "is") (ibi . 15) (s . "Three"))))
+      (should-not (seq-find (lambda (command) (equal (alist-get 'ty command) "ae"))
+                            (plist-get plan :commands)))
+      (should (member '((ty . "as") (st . "list") (si . 20) (ei . 20)
+                        (sm (ls_nest . 0) (ls_id . "kix.paste")))
+                      (plist-get plan :commands))))))
+
+(ert-deftest gdocs-test-push-refuses-to-change-list-type ()
+  "A push that turns existing bullets into numbers, or back, is refused.
+A buffer pulled before pasted bullets were read as bullets shows them
+numbered; pushing it would rewrite every such item as a new list."
+  (let* ((state (gdocs-test--pasted-bullets-state))
+         (scoped (gdocs--state-for-tab state "t.work")))
+    (should (equal (gdocs--list-type-changes scoped "Intro\n1. One\n2. Two\n") '("One" "Two")))
+    (should-not (gdocs--list-type-changes scoped "Intro\n- One\n- Two\n- Three\n"))
+    (should-not (gdocs--list-type-changes scoped "Intro\n- One\n- Two\n\n1. Three\n"))
+    (let ((err (should-error (gdocs-test--state-plan state "- One\n- Two\n" "1. One\n2. Two\n")
+                             :type 'user-error)))
+      (should (string-match-p "change 2 existing list items between bullets and numbers"
+                              (error-message-string err)))
+      (should (string-match-p "pull again" (error-message-string err))))))
+
 (ert-deftest gdocs-test-tab-removes-the-last-paragraphs ()
   "Removing a tab's last paragraphs leaves no empty paragraph at its end."
   (let ((state (gdocs-test--two-item-state)))
@@ -3745,6 +3787,34 @@ END is the inclusive final OT position."
                              :runs (list (gdocs-dm-make-run "After"))))))
            (new (gdocs-dm-from-org first)))
       (should-not (gdocs-dm-to-incremental-save-commands old new)))))
+
+(ert-deftest gdocs-test-pasted-list-glyph-types-render-their-marker ()
+  "Glyph types from pasted HTML render as bullets or numbers, as in Google Docs.
+The editor maps disc, circle and square to glyph types 0, 1 and 2, a
+symbol bullet is 9, decimal and the letter and roman styles are 3 to 7 or
+10 to 15, and a list without a marker is 8 or 16."
+  (let* ((body "Disc\nplain\nSymbol\nplain\nDecimal\nplain\nNone\nplain\nRoman\n")
+         (definition (lambda (id types)
+                       `((ty . "ae") (et . "list") (id . ,id)
+                         (epm (le_nb . ,(cl-loop for n from 0 to 8
+                                                 collect (cons (intern (format "nl_%d" n))
+                                                               `((b_gt . ,(nth (mod n 3) types))))))))))
+         (ops (append (list (gdocs-test--insert-op body)
+                            (funcall definition "kix.disc" '(0 1 2))
+                            (funcall definition "kix.sym" '(9 9 9))
+                            (funcall definition "kix.dec" '(3 5 7))
+                            (funcall definition "kix.none" '(8 16 8))
+                            (funcall definition "kix.roman" '(14 15 10)))
+                      (cl-loop for (line id) in '((1 "kix.disc") (3 "kix.sym") (5 "kix.dec")
+                                                  (7 "kix.none") (9 "kix.roman"))
+                               collect (gdocs-test--list-binding-op body (list :id id :line line))))))
+    (should (equal (gdocs-dm-to-org (gdocs-dm-from-ops 1 "d" nil body ops))
+                   "- Disc\nplain\n- Symbol\nplain\n1. Decimal\nplain\n- None\nplain\n1. Roman\n"))
+    (dolist (case '((0 . :bullet) (1 . :bullet) (2 . :bullet) (9 . :bullet) (8 . :bullet)
+                    (16 . :bullet) (17 . :checkbox) (3 . :number) (7 . :number)
+                    (10 . :number) (15 . :number) (99 . :number)))
+      (should (eq (gdocs--list-glyph-kind `(("l" (0 :gt ,(car case)))) "l" 0)
+                  (cdr case))))))
 
 (ert-deftest gdocs-test-render-list-variants-and-nesting ()
   "Bullet/number glyphs and nesting become stable Org list markers."

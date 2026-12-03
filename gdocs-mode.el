@@ -1493,6 +1493,7 @@ show, see `gdocs--body-with-images'."
     (when-let* ((change (car changes)))
       (let* ((scoped (plist-get change :state))
              (local (plist-get change :local))
+             (_ (gdocs--check-list-types scoped local))
              (plan (gdocs--tab-change-plan
                     doc-id scoped (plist-get change :remote) local)))
         (gdocs--push-preflight scoped local plan)
@@ -4172,12 +4173,60 @@ absent opValue clears an anchor and is skipped."
 
 (defun gdocs--list-glyph-kind (defs list-id nest)
   "Look up list LIST-ID's NEST level in DEFS.
-Return :bullet, :checkbox or :number."
+Return :bullet, :checkbox or :number, from the level's glyph type
+`b_gt'.  The Docs editor maps a CSS list style to a glyph type: disc 0,
+circle 1 and square 2 are bullets, as is 9, which shows the symbol
+`b_gs'; decimal, letters and roman numerals, 3 to 7 or 10 to 15, number
+the items; none, 8 or 16, shows no marker; 17 is a checkbox.  HTML
+pasted in the editor keeps types 0 to 8.  A list without a marker has
+no Org form, so it is shown as bullets.  An unknown type numbers the
+items."
   (let* ((nests (cdr (assoc list-id defs)))
          (entry (cdr (assq nest nests)))
          (gt (plist-get entry :gt)))
-    ;; Glyph type 9 is a bullet, 17 a checkbox, others number the items.
-    (pcase gt (9 :bullet) (17 :checkbox) (_ :number))))
+    (pcase gt
+      ((or 0 1 2 8 9 16) :bullet)
+      (17 :checkbox)
+      (_ :number))))
+
+(defun gdocs--list-type-changes (state local-body)
+  "Return the list items of LOCAL-BODY whose list type the push would change.
+An item changes type when a list item of STATE has its text but none of
+those items has its type: bullets or numbers.  Items with no text and
+checkboxes are left out.  Return the texts of the changed items."
+  (let ((remote-types (make-hash-table :test #'equal))
+        (changes nil))
+    (dolist (paragraph (gdocs-dm-paragraphs
+                        (gdocs-dm-from-ops (plist-get state :revision) nil nil
+                                           (or (plist-get state :ot-body) "")
+                                           (plist-get state :ot-ops))))
+      (let ((text (gdocs-dm-runs-text (plist-get paragraph :runs)))
+            (glyph (plist-get paragraph :glyph)))
+        (when (and (eq (plist-get paragraph :kind) :list)
+                   (memq glyph '(:bullet :number))
+                   (not (string-empty-p text)))
+          (cl-pushnew glyph (gethash text remote-types)))))
+    (dolist (paragraph (gdocs-dm-paragraphs (gdocs-dm-from-org local-body)))
+      (let* ((text (gdocs-dm-runs-text (plist-get paragraph :runs)))
+             (glyph (plist-get paragraph :glyph))
+             (types (gethash text remote-types)))
+        (when (and (eq (plist-get paragraph :kind) :list)
+                   (memq glyph '(:bullet :number))
+                   types
+                   (not (memq glyph types)))
+          (push text changes))))
+    (nreverse changes)))
+
+(defun gdocs--check-list-types (state local-body)
+  "Refuse a push of LOCAL-BODY that changes the type of lists in STATE.
+Such a push rewrites the items as new lists, see
+`gdocs--list-type-changes'.  A buffer pulled before gdocs-mode read the
+bullets of pasted lists shows them numbered, and pushing it would turn
+every such list into a numbered one."
+  (when-let* ((changes (gdocs--list-type-changes state local-body)))
+    (user-error "gdocs: Push refused: it would change %d existing list item%s between bullets and numbers, such as %S; if this buffer was pulled before gdocs-mode read pasted bullets, pull again; to change a list's type, change it in Google Docs"
+                (length changes) (if (cdr changes) "s" "")
+                (truncate-string-to-width (car changes) 60 nil nil t))))
 
 (defun gdocs--build-runs
     (body ts-vec start end &optional link-vec inline-object-vec)
@@ -15446,7 +15495,8 @@ STATE and HTML are the fresh edit state and page, and LOCAL-REV the
 buffer's revision.  RELEASE ends the push, with an error or nil."
   (let ((remote-rev (plist-get state :revision)))
     (condition-case sig
-        (let* ((remote-body
+        (let* ((_ (gdocs--check-list-types state local-body))
+               (remote-body
                 (gdocs--ot-remote-org-body doc-id html state))
                (plan (gdocs--push-plan-for-diff
                       state local-body remote-body)))

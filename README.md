@@ -341,6 +341,8 @@ Push pairs each old paragraph with its new version before it computes edits. A p
 
 Google Docs checklists show as Org checkboxes, `- [ ] item` and `- [X] item`. Changing a box checks or unchecks the item. A new item with a checkbox becomes a checklist item with that state. The partial state `[-]` has no Google equivalent and stays literal text.
 
+A Google list shows as `-` items when Google shows it with bullets, including lists pasted from HTML, whose bullets are discs, circles or squares, and lists with no marker. It shows as `1.` items when Google numbers it. A push refuses to change an existing list item between bullets and numbers: change a list's type in Google Docs. A buffer pulled before gdocs-mode read pasted bullets shows them numbered, so pull it again before you push it.
+
 Paragraphs of any kind can be added or removed whole, at any place in the tab, including after its last paragraph:
 
 - A new paragraph is inserted at the start of the paragraph after it, which keeps that paragraph's formatting. It gets the default paragraph style, and a heading gets its level.
