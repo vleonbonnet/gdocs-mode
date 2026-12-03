@@ -1156,6 +1156,116 @@ numbered; pushing it would rewrite every such item as a new list."
                               (error-message-string err)))
       (should (string-match-p "pull again" (error-message-string err))))))
 
+(defun gdocs-test--pasted-headings-state ()
+  "Return a tab with headings pasted from HTML: explicit size, color, spacing.
+\"Big\" is a Heading 1 of 23pt text with 24pt space before it, \"Small\"
+a Heading 3 of 13pt black text, and \"Text one\" has 12pt spacing and
+red text."
+  (gdocs-test--one-tab-state
+   "Big\nText one\nSmall\nText two\n"
+   '(((ty . "as") (st . "paragraph") (si . 4) (ei . 4)
+      (sm (ps_hd . 1) (ps_hdid . "h.big") (ps_sb . 24.0) (ps_sb_i . :json-false)))
+     ((ty . "as") (st . "paragraph") (si . 13) (ei . 13)
+      (sm (ps_sb . 12.0) (ps_sb_i . :json-false) (ps_sa . 12.0) (ps_sa_i . :json-false)))
+     ((ty . "as") (st . "paragraph") (si . 19) (ei . 19)
+      (sm (ps_hd . 3) (ps_hdid . "h.small") (ps_sb . 14.0) (ps_sb_i . :json-false)))
+     ((ty . "as") (st . "text") (si . 1) (ei . 4)
+      (sm (ts_fs . 23.0) (ts_fs_i . :json-false) (ts_bd . t) (ts_bd_i . :json-false)))
+     ((ty . "as") (st . "text") (si . 5) (ei . 13)
+      (sm (ts_fgc2 (hclr_color . "#ff0000") (clr_type . 0)) (ts_fgc2_i . :json-false)))
+     ((ty . "as") (st . "text") (si . 14) (ei . 19)
+      (sm (ts_fs . 13.0) (ts_fs_i . :json-false)
+          (ts_fgc2 (hclr_color . "#000000") (clr_type . 0)) (ts_fgc2_i . :json-false))))))
+
+(ert-deftest gdocs-test-heading-moves-to-another-level-in-place ()
+  "A heading moved to another level keeps its text and takes the new level's look.
+Its explicit size, color and font family, and its spacing, are reset to
+inherit, so the named heading style applies; bold, which Org shows, stays."
+  (let ((reset '((ts_fs_i . t) (ts_fgc2_i . t) (ts_ff_i . t))))
+    (let ((plan (gdocs-test--state-plan (gdocs-test--pasted-headings-state)
+                                        "** *Big*\n" "*** *Big*\n")))
+      (should (equal (plist-get plan :commands)
+                     `(((ty . "as") (st . "text") (si . 1) (ei . 3) (sm . ,reset))
+                       ((ty . "as") (st . "text") (si . 4) (ei . 4) (sm . ,reset))
+                       ((ty . "as") (st . "paragraph") (si . 4) (ei . 4)
+                        (sm (ps_hd . 2) (ps_sb_i . t) (ps_sa_i . t) (ps_ls_i . t))))))
+      (should (equal (plist-get (car (plist-get plan :expect)) :class) '(:heading 2))))
+    (let ((plan (gdocs-test--state-plan (gdocs-test--pasted-headings-state)
+                                        "**** Small\n" "*** Small\n")))
+      (should-not (seq-find (lambda (command) (member (alist-get 'ty command) '("is" "ds")))
+                            (plist-get plan :commands)))
+      (should (member '((ty . "as") (st . "paragraph") (si . 19) (ei . 19)
+                        (sm (ps_hd . 2) (ps_sb_i . t) (ps_sa_i . t) (ps_ls_i . t)))
+                      (plist-get plan :commands)))
+      (should (equal (plist-get (nth 2 (plist-get plan :expect)) :class) '(:heading 2))))))
+
+(ert-deftest gdocs-test-heading-level-keeps-link-color-and-code-font ()
+  "A heading moved to another level keeps the color of a link and the font of code."
+  (let* ((body "See docs now\nText\n")
+         (state (gdocs-test--one-tab-state
+                 body
+                 '(((ty . "as") (st . "paragraph") (si . 13) (ei . 13) (sm (ps_hd . 3)))
+                   ((ty . "as") (st . "link") (si . 5) (ei . 8)
+                    (sm (lnks_link (lnk_type . 0) (ulnk_url . "https://example.com")))))))
+         (plan (gdocs-test--state-plan state "**** See [[https://example.com][docs]] now\n"
+                                       "*** See [[https://example.com][docs]] now\n")))
+    (should (equal (seq-take (plist-get plan :commands) 3)
+                   '(((ty . "as") (st . "text") (si . 1) (ei . 4)
+                      (sm (ts_fs_i . t) (ts_fgc2_i . t) (ts_ff_i . t)))
+                     ((ty . "as") (st . "text") (si . 5) (ei . 8)
+                      (sm (ts_fs_i . t) (ts_ff_i . t)))
+                     ((ty . "as") (st . "text") (si . 9) (ei . 12)
+                      (sm (ts_fs_i . t) (ts_fgc2_i . t) (ts_ff_i . t))))))
+    (should (equal (gdocs--heading-look-text-flags :code nil)
+                   '((ts_fs_i . t) (ts_fgc2_i . t))))))
+
+(ert-deftest gdocs-test-new-heading-takes-its-named-style ()
+  "A new heading does not copy the explicit size of the headings near it."
+  (let* ((plan (gdocs-test--state-plan (gdocs-test--pasted-headings-state)
+                                       "Text one\n" "Text one\n\n** New heading\n"))
+         (texts (gdocs-test--commands-of plan "as" "text")))
+    (should (equal (car (plist-get plan :commands))
+                   '((ty . "is") (ibi . 14) (s . "New heading\n"))))
+    (should (length= texts 2))
+    (dolist (command texts)
+      (let ((sm (alist-get 'sm command)))
+        (should-not (assq 'ts_fs sm))
+        (should (eq (alist-get 'ts_fs_i sm) t))
+        (should (eq (alist-get 'ts_fgc2_i sm) t))
+        (should (eq (alist-get 'ts_ff_i sm) t))))
+    (should (equal (alist-get 'sm (car (gdocs-test--commands-of plan "as" "paragraph")))
+                   '((ps_hd . 1) (ps_sb_i . t) (ps_sa_i . t) (ps_ls_i . t))))))
+
+(ert-deftest gdocs-test-heading-text-edit-keeps-its-look ()
+  "A heading whose level does not change keeps its explicit styles."
+  (let ((plan (gdocs-test--state-plan (gdocs-test--pasted-headings-state)
+                                      "** *Big*\n" "** *Bigger*\n")))
+    (should-not (seq-find (lambda (command)
+                            (or (assq 'ts_fs_i (alist-get 'sm command))
+                                (equal (alist-get 'st command) "paragraph")))
+                          (plist-get plan :commands)))))
+
+(ert-deftest gdocs-test-moved-paragraph-keeps-its-look ()
+  "A paragraph moved elsewhere keeps its paragraph spacing and text color.
+It is deleted and inserted again; the inserted copy takes the styles of
+the deleted one, not those of the paragraph it is inserted into."
+  (let* ((plan (gdocs-test--state-plan (gdocs-test--pasted-headings-state)
+                                       "\nText one\n\n**** Small\n\nText two\n"
+                                       "\n**** Small\n\nText two\nText one\n"))
+         (commands (plist-get plan :commands))
+         (moved (seq-find (lambda (command)
+                            (and (equal (alist-get 'st command) "text")
+                                 (equal (alist-get 'ts_fgc2 (alist-get 'sm command))
+                                        '((hclr_color . "#ff0000") (clr_type . 0)))))
+                          commands))
+         (paragraph (car (last (gdocs-test--commands-of plan "as" "paragraph")))))
+    (should (member '((ty . "ds") (si . 5) (ei . 13)) commands))
+    (should moved)
+    (should (eq (alist-get 'ts_fgc2_i (alist-get 'sm moved)) :json-false))
+    (should (equal (alist-get 'ps_sb (alist-get 'sm paragraph)) 12.0))
+    (should (equal (alist-get 'ps_sa (alist-get 'sm paragraph)) 12.0))
+    (should-not (assq 'ps_hdid (alist-get 'sm paragraph)))))
+
 (ert-deftest gdocs-test-tab-removes-the-last-paragraphs ()
   "Removing a tab's last paragraphs leaves no empty paragraph at its end."
   (let ((state (gdocs-test--two-item-state)))

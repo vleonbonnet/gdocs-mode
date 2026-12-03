@@ -8082,24 +8082,42 @@ PAIRABLE accepts all.  The pairs are in ascending order."
       (setq previous-i (1+ (car anchor)) previous-j (1+ (cdr anchor))))
     (nreverse pairs)))
 
+(defun gdocs--releveled-heading-p (a b)
+  "Return non-nil when heading B is heading A at another level.
+B may also have A's text edited, see `gdocs--paragraphs-similar-p'.
+Return `equal' when only the level differs, `similar' otherwise."
+  (when (and (eq (plist-get a :kind) :heading)
+             (eq (plist-get b :kind) :heading)
+             (not (eql (or (plist-get a :level) 1) (or (plist-get b :level) 1))))
+    (let ((b-at-a (plist-put (copy-sequence b) :level (or (plist-get a :level) 1))))
+      (cond ((gdocs--paragraph-equal-p a b-at-a) 'equal)
+            ((gdocs--paragraphs-similar-p a b-at-a) 'similar)))))
+
 (defun gdocs--paragraph-pairs (old new)
   "Return the pairs (I . J) where NEW[J] is paragraph OLD[I] edited.
 OLD and NEW are vectors.  Similar paragraphs, see
 `gdocs--paragraphs-similar-p', anchor the pairing as a heaviest common
 subsequence, where an unchanged paragraph weighs more than a similar one:
 a paragraph is not rewritten into a similar new one when it also appears
-unchanged.  Between two anchors, as many old as new paragraphs with the
-same structures pair one to one: that is a rewrite, not a replacement.
-The pairs are in ascending order, see `gdocs--weighted-pairs'."
+unchanged.  A heading moved to another level, see
+`gdocs--releveled-heading-p', pairs too, but weighs less than a paragraph
+that keeps its structure.  Between two anchors, as many old as new
+paragraphs with the same structures pair one to one: that is a rewrite,
+not a replacement.  The pairs are in ascending order, see
+`gdocs--weighted-pairs'."
   (gdocs--weighted-pairs
    (length old) (length new)
    (lambda (x y)
      (cond ((gdocs--paragraph-equal-p (aref old x) (aref new y)) 3)
            ((gdocs--paragraphs-similar-p (aref old x) (aref new y)) 2)
-           (t 0)))
+           (t (pcase (gdocs--releveled-heading-p (aref old x) (aref new y))
+                ('equal 2)
+                ('similar 1)
+                (_ 0)))))
    (lambda (x y)
-     (equal (gdocs--paragraph-class (aref old x))
-            (gdocs--paragraph-class (aref new y))))))
+     (or (equal (gdocs--paragraph-class (aref old x))
+                (gdocs--paragraph-class (aref new y)))
+         (gdocs--releveled-heading-p (aref old x) (aref new y))))))
 
 (defun gdocs--dropdown-cell-id (cell)
   "Return the entity id of CELL when it holds a dropdown chip, or nil."
@@ -8543,7 +8561,9 @@ body, and ENTITIES the document's entity table, see `gdocs--doc-entities'.
 
 A paragraph that was edited is changed in place, character by
 character; a remote object it gains is created and one it loses is
-deleted.  A paragraph of any kind can be removed or added whole: it is
+deleted.  A heading moved to another level keeps its text, which takes
+the look of its new level, see `gdocs--heading-level-commands'.  A
+paragraph of any kind can be removed or added whole: it is
 deleted with its newline, or inserted with a newline at the start of the
 paragraph that follows it, which keeps that paragraph's formatting.  A
 table is edited cell by cell, and its rows and columns are added and
@@ -8561,7 +8581,7 @@ with merged cells keeps its rows and columns."
                     decoded new prefix suffix
                     (mapcar (lambda (pair) (cons (+ prefix (car pair)) (+ prefix (cdr pair))))
                             pairs)))
-         (i 0) (j 0) edits)
+         (i 0) (j 0) edits removed)
     (cl-flet ((add-paragraphs (before paragraphs)
                 (when paragraphs
                   (let ((items (mapcar
@@ -8591,6 +8611,11 @@ with merged cells keeps its rows and columns."
                (anchor (funcall raw-at k))
                (added (cl-loop for x from j below (cdr pair) collect (aref fresh x))))
           (remove-paragraphs (funcall raw-at (+ prefix i)) anchor)
+          (cl-loop for x from i below (car pair)
+                   for k = (+ prefix x)
+                   for index = (funcall raw-at k)
+                   when (eq (nth index raw) (nth k decoded))
+                   do (push (cons (nth k shown) index) removed))
           (when (< (car pair) old-count)
             (let* ((before (nth k shown))
                    (after (aref fresh (cdr pair)))
@@ -8617,6 +8642,15 @@ with merged cells keeps its rows and columns."
                   (push (list :index anchor :heading-id id
                               :offset (length (plist-get entry :cells)))
                         edits))
+                (when (gdocs--releveled-heading-p before after)
+                  (push (list :index anchor :offset 0
+                              :heading-level (or (plist-get after :level) 1)
+                              :lead located
+                              :cells (gdocs--paragraph-cells after)
+                              :span (+ (length (plist-get entry :cells))
+                                       (- (length (gdocs--paragraph-cells after))
+                                          (length (gdocs--paragraph-cells before)))))
+                        edits))
                 (when (and (eq (plist-get after :glyph) :checkbox)
                            (eq (plist-get (nth anchor raw) :glyph) :checkbox)
                            (not (eq (plist-get after :checked)
@@ -8633,8 +8667,48 @@ with merged cells keeps its rows and columns."
                                (gdocs-dm-runs-text (plist-get before :runs)) 60 nil nil t))))))
           (add-paragraphs anchor added))
         (setq i (1+ (car pair)) j (1+ (cdr pair)))))
+    (gdocs--mark-moved-paragraphs edits (nreverse removed) table)
     (let ((plan (gdocs--tab-surgical-commands edits table ops body raw list-map entities)))
       (plist-put plan :expect (gdocs--surgical-prediction raw table edits)))))
+
+(defun gdocs--plain-cells-p (cells)
+  "Return non-nil when CELLS hold only characters: no object or marker."
+  (seq-every-p (lambda (cell) (null (nth 3 cell))) cells))
+
+(defun gdocs--mark-moved-paragraphs (edits removed table)
+  "Mark the paragraphs EDITS add that move a paragraph EDITS remove.
+REMOVED holds (SHOWN . INDEX) for each removed paragraph: SHOWN is its
+Org view and INDEX its place in TABLE.  An added plain paragraph or
+heading moves a removed one of the same structure that Org shows the
+same, or, for a plain paragraph, with similar text, see
+`gdocs--paragraphs-similar-p'.  Neither may hold an object.  Each
+removed paragraph moves at most once.  The added item gets `:source',
+INDEX, and `:exact' when Org shows both the same; it then keeps the
+paragraph style of the removed paragraph, and its text styles when exact,
+see `gdocs--surgical-add-commands'."
+  (let ((candidates (seq-filter
+                     (lambda (entry)
+                       (and (memq (plist-get (car entry) :kind) '(:para :heading))
+                            (gdocs--plain-cells-p
+                             (plist-get (aref table (cdr entry)) :cells))))
+                     removed)))
+    (dolist (edit edits)
+      (dolist (item (plist-get edit :add))
+        (let ((paragraph (plist-get item :paragraph)))
+          (when (and candidates
+                     (memq (plist-get paragraph :kind) '(:para :heading))
+                     (gdocs--plain-cells-p (plist-get item :cells)))
+            (let* ((exact (seq-find (lambda (entry)
+                                      (gdocs--paragraph-equal-p (car entry) paragraph))
+                                    candidates))
+                   (match (or exact
+                              (and (eq (plist-get paragraph :kind) :para)
+                                   (seq-find (lambda (entry)
+                                               (gdocs--paragraphs-similar-p (car entry) paragraph))
+                                             candidates)))))
+              (when match
+                (setq candidates (delq match candidates))
+                (nconc item (list :source (cdr match) :exact (and exact t)))))))))))
 
 (defun gdocs--style-source-for-class (table index class attributes)
   "Return the OT position of the character text with ATTRIBUTES copies.
@@ -8675,7 +8749,9 @@ The paragraphs go at the start of paragraph `:index', or after the last
 paragraph when `:index' is past it.  Their text copies the look of the
 nearest paragraphs of the same structure.  List items join or start a
 list and take its indentation; other paragraphs get the default
-paragraph style, which a heading completes with its level.
+paragraph style, which a heading completes with its level.  A heading
+takes the font size, color, font family and spacing of its named style,
+not those of the headings it copies, see `gdocs--heading-look-text-keys'.
 
 Google ends a tab with a newline outside its text.  When the text ends
 with a newline, the last added paragraph takes that final newline.  When
@@ -8738,35 +8814,56 @@ paragraph is added after it to take the final newline."
                (reused (and append-mode (null rest)))
                (current-paragraph (and reused (gdocs--style-at context :paragraph final)))
                (current-list (and reused (gdocs--style-at context :list final)))
-               (paragraph-sm nil))
+               (paragraph-sm nil)
+               ;; A moved paragraph keeps its look, see `gdocs--mark-moved-paragraphs'.
+               (source (plist-get item :source))
+               (source-start (and source (plist-get (aref table source) :start)))
+               (source-newline (and source (+ source-start
+                                              (length (plist-get (aref table source) :cells)))))
+               (exact (and source (plist-get item :exact)
+                           (length= cells (- source-newline source-start)))))
           (dolist (command (gdocs--entity-commands cells at))
             (push command commands))
           (when (eq (car class) :table)
             (push (gdocs--table-op paragraph at) commands))
-          (dolist (run (gdocs--cell-runs (vconcat cells)))
+          (when exact
+            (dolist (command (gdocs--moved-text-commands
+                              context at source-start (length cells) inherited inherited-link))
+              (push command commands)))
+          (dolist (run (and (not exact) (gdocs--cell-runs (vconcat cells))))
             (let ((attributes (nth 2 run))
                   (from (+ at (nth 0 run))))
               (unless (nth 3 run)
-                (let ((to (+ from (nth 1 run) -1)))
+                (let* ((to (+ from (nth 1 run) -1))
+                       (sm (gdocs--copied-text-sm
+                            inherited
+                            (gdocs--style-at
+                             context :text
+                             (gdocs--style-source-for-class table reference class attributes))
+                            (car attributes))))
                   (push `((ty . "as") (st . "text") (si . ,from) (ei . ,to)
-                          (sm . ,(gdocs--copied-text-sm
-                                  inherited
-                                  (gdocs--style-at
-                                   context :text
-                                   (gdocs--style-source-for-class table reference class attributes))
-                                  (car attributes))))
+                          (sm . ,(if (eq (car class) :heading)
+                                     (gdocs--heading-look-text-sm
+                                      sm (gdocs--code-style (car attributes)) (cdr attributes))
+                                   sm)))
                         commands)
                   (unless (equal (cdr attributes) inherited-link)
                     (push `((ty . "as") (st . "link") (si . ,from) (ei . ,to)
                             (sm . ,(gdocs--link-sm (cdr attributes))))
                           commands))))))
-          (push `((ty . "as") (st . "text") (si . ,newline) (ei . ,newline)
-                  (sm . ,(gdocs--copied-text-sm
-                          (if reused (gdocs--style-at context :text final) inherited)
-                          (gdocs--style-at context :text
-                                           (gdocs--class-newline table reference class))
-                          nil)))
-                commands)
+          (let* ((current (if reused (gdocs--style-at context :text final) inherited))
+                 (sm (if exact
+                         (gdocs--copied-sm current (gdocs--style-at context :text source-newline))
+                       (gdocs--copied-text-sm
+                        current
+                        (gdocs--style-at context :text
+                                         (gdocs--class-newline table reference class))
+                        nil))))
+            (push `((ty . "as") (st . "text") (si . ,newline) (ei . ,newline)
+                    (sm . ,(if (and (eq (car class) :heading) (not exact))
+                               (gdocs--heading-look-text-sm sm)
+                             sm)))
+                  commands))
           (when (and inherited-link (not reused))
             (push `((ty . "as") (st . "link") (si . ,newline) (ei . ,newline)
                     (sm . ,(gdocs--link-sm nil)))
@@ -8779,18 +8876,34 @@ paragraph is added after it to take the final newline."
             (when current-list
               (push `((ty . "as") (st . "list") (si . ,newline) (ei . ,newline) (sm (ls_id)))
                     commands)))
-          (when (eq (car class) :heading)
+          (when (and (eq (car class) :heading) (not exact))
             (setf (alist-get 'ps_hd paragraph-sm) (cadr class)
-                  (alist-get 'ps_hd_i paragraph-sm) :json-false))
+                  (alist-get 'ps_hd_i paragraph-sm) :json-false)
+            (setq paragraph-sm (append paragraph-sm (gdocs--heading-look-paragraph-flags))))
           ;; A single-tab document shows Title and Subtitle as keywords.
           (when (memq (plist-get paragraph :kind) '(:title :subtitle))
             (setf (alist-get 'ps_hd paragraph-sm)
                   (if (eq (plist-get paragraph :kind) :title) 100 101)
                   (alist-get 'ps_hd_i paragraph-sm) :json-false))
-          (when (or paragraph-sm current-paragraph)
+          (cond
+           (source
+            ;; The new newline has the style of the paragraph it was
+            ;; inserted into; the moved paragraph's own style replaces it.
+            (push `((ty . "as") (st . "paragraph") (si . ,newline) (ei . ,newline)
+                    (sm . ,(gdocs--copied-paragraph-sm
+                            (gdocs--style-at context :paragraph
+                                             (if (or reused append-mode)
+                                                 final
+                                               (+ position (length (plist-get (aref table index) :cells)))))
+                            (append (seq-remove (lambda (entry) (memq (car entry) '(ps_hdid ps_hdid_i)))
+                                                (gdocs--style-at context :paragraph source-newline))
+                                    (and (eq (car class) :heading) (not exact)
+                                         `((ps_hd . ,(cadr class))))))))
+                  commands))
+           ((or paragraph-sm current-paragraph)
             (push `((ty . "as") (st . "paragraph") (si . ,newline) (ei . ,newline)
                     (sm . ,(gdocs--copied-paragraph-sm current-paragraph paragraph-sm)))
-                  commands))
+                  commands)))
           (when-let* ((id (gdocs--heading-id-change paragraph nil (plist-get context :raw))))
             (push (gdocs--heading-id-command newline id) commands))
           (setq at (1+ newline))))
@@ -8798,6 +8911,26 @@ paragraph is added after it to take the final newline."
     (let ((ordered (nreverse commands)))
       (append (seq-filter (lambda (command) (equal (alist-get 'et command) "list")) ordered)
               (seq-remove (lambda (command) (equal (alist-get 'et command) "list")) ordered)))))
+
+(defun gdocs--moved-text-commands (context at source length inherited inherited-link)
+  "Return the commands that style LENGTH characters inserted at AT.
+They copy, character by character, the text and link styles of the
+characters at SOURCE, which the save deletes: the characters move.
+CONTEXT is the plist `gdocs--tab-surgical-commands' builds; inserted text
+first takes INHERITED, the style of the character before it, and its
+link INHERITED-LINK."
+  (let ((runs nil))
+    (dotimes (k length)
+      (let ((sm (gdocs--copied-sm inherited (gdocs--style-at context :text (+ source k))))
+            (link (gdocs--sm-link-url (gdocs--style-at context :link (+ source k)))))
+        (if (and runs (equal (nth 2 (car runs)) sm) (equal (nth 3 (car runs)) link))
+            (setf (nth 1 (car runs)) (+ at k))
+          (push (list (+ at k) (+ at k) sm link) runs))))
+    (cl-loop for (from to sm link) in (nreverse runs)
+             collect `((ty . "as") (st . "text") (si . ,from) (ei . ,to) (sm . ,sm))
+             unless (equal link inherited-link)
+             collect `((ty . "as") (st . "link") (si . ,from) (ei . ,to)
+                       (sm . ,(gdocs--link-sm link))))))
 
 (defun gdocs--surgical-edit-position (edit table)
   "Return the OT position where EDIT starts, located through TABLE.
@@ -8815,8 +8948,10 @@ table, rows and cells are deleted first; then new rows are inserted,
 and new cells after them, so the cells come first and end the row
 before.  The column list of a table changes at its opening marker,
 before paragraphs are added in front of the table, see
-`gdocs--table-edits'."
-  (cond ((or (plist-member edit :columns)
+`gdocs--table-edits'.  A heading moves to another level once its text
+is edited, and before paragraphs are added in front of it."
+  (cond ((plist-member edit :heading-level) 2.5)
+        ((or (plist-member edit :columns)
              (plist-member edit :length) (plist-member edit :heading-id)
              (plist-member edit :checked))
          0)
@@ -8939,6 +9074,13 @@ save.  Entities left without an attachment are deleted, see
                  ((plist-get edit :heading-id)
                   (push (list :ot-start start :ot-end start :delete-count 0 :restyle t) ranges)
                   (list (gdocs--heading-id-command start (plist-get edit :heading-id))))
+                 ((plist-member edit :heading-level)
+                  (push (list :ot-start start :ot-end (+ start (plist-get edit :span))
+                              :delete-count 0 :restyle t)
+                        ranges)
+                  (gdocs--heading-level-commands
+                   start (plist-get edit :span) (plist-get edit :heading-level)
+                   (plist-get edit :lead) (plist-get edit :cells)))
                  ((plist-member edit :checked)
                   (push (list :ot-start start :ot-end start :delete-count 0 :restyle t) ranges)
                   (list `((ty . "as") (st . "list") (si . ,start) (ei . ,start)
@@ -9044,6 +9186,7 @@ tab.  `gdocs--tab-prediction-matches-p' compares a fresh state with it."
   (let ((by-index (make-hash-table))
         (added (make-hash-table))
         (heading-ids (make-hash-table))
+        (levels (make-hash-table))
         (checks (make-hash-table))
         (columns (make-hash-table))
         (removed nil)
@@ -9051,6 +9194,8 @@ tab.  `gdocs--tab-prediction-matches-p' compares a fresh state with it."
     (dolist (edit edits)
       (cond ((plist-member edit :heading-id)
              (puthash (plist-get edit :index) (plist-get edit :heading-id) heading-ids))
+            ((plist-member edit :heading-level)
+             (puthash (plist-get edit :index) (plist-get edit :heading-level) levels))
             ((plist-member edit :checked)
              (puthash (plist-get edit :index) (if (plist-get edit :checked) :yes :no) checks))
             ((plist-member edit :columns)
@@ -9107,7 +9252,10 @@ tab.  `gdocs--tab-prediction-matches-p' compares a fresh state with it."
                                        (gdocs--prediction-cells (plist-get edit :insert))
                                        (nthcdr (+ offset (plist-get edit :delete))
                                                cells))))))
-             (append (list :class (gdocs--prediction-class paragraph) :cells cells)
+             (append (list :class (if (gethash index levels)
+                                      (list :heading (gethash index levels))
+                                    (gdocs--prediction-class paragraph))
+                           :cells cells)
                      (and (gethash index heading-ids)
                           (list :heading-id (gethash index heading-ids)))
                      (and (gethash index columns)
@@ -9816,6 +9964,78 @@ width of old column A."
                                (list `((op . "reference") (opIndex . ,k)
                                        (opValue . ,width))))))))))
      (plist-get edit :columns))))
+
+;; A heading pasted into Google Docs keeps the font size, color and
+;; paragraph spacing of its source as explicit styles.  At its own level
+;; they look right, but a heading moved to another level, or a new heading
+;; that copies them, would keep the look of the old level.
+(defconst gdocs--heading-look-text-keys '(ts_fs ts_fgc2 ts_ff)
+  "Text style keys that give a heading the look of its named style.
+Font size, color and font family are reset to inherit on the text of a
+heading that moves to another level and of a new heading, so the
+document's heading style applies.  Org shows link color and code font,
+so a link keeps its color and code its font family.")
+
+(defconst gdocs--heading-look-paragraph-keys '(ps_sb ps_sa ps_ls)
+  "Paragraph style keys that give a heading the spacing of its named style.
+Space before, space after and line spacing are reset to inherit on a
+heading that moves to another level and on a new heading.")
+
+(defun gdocs--heading-look-text-flags (&optional code link)
+  "Return the inherit flags that give heading text its named style's look.
+They reset `gdocs--heading-look-text-keys', except the font family of
+CODE and the color of a LINK, which Org shows."
+  (cl-loop for key in gdocs--heading-look-text-keys
+           unless (or (and code (eq key 'ts_ff)) (and link (eq key 'ts_fgc2)))
+           collect (cons (intern (format "%s_i" key)) t)))
+
+(defun gdocs--heading-look-text-sm (sm &optional code link)
+  "Return text style SM with the look of its heading's named style.
+The keys of `gdocs--heading-look-text-flags', for CODE and LINK, lose
+their value in SM and are set to inherit."
+  (let ((sm (copy-alist sm)))
+    (dolist (flag (gdocs--heading-look-text-flags code link) sm)
+      (setq sm (assq-delete-all (intern (string-remove-suffix "_i" (symbol-name (car flag))))
+                                sm))
+      (setf (alist-get (car flag) sm) t))))
+
+(defun gdocs--heading-look-paragraph-flags ()
+  "Return the inherit flags of `gdocs--heading-look-paragraph-keys'."
+  (mapcar (lambda (key) (cons (intern (format "%s_i" key)) t))
+          gdocs--heading-look-paragraph-keys))
+
+(defun gdocs--heading-level-commands (start span level lead cells)
+  "Return the commands that move the heading at START to heading LEVEL.
+Its text is SPAN characters long and its newline follows.  CELLS are the
+cells Org shows, which start LEAD characters into the text.  The
+paragraph takes LEVEL, and its text and spacing the look of the named
+style of LEVEL, see `gdocs--heading-look-text-keys' and
+`gdocs--heading-look-paragraph-keys'.  Bold, italic, underline, strike,
+links and code, which Org shows, stay."
+  (let* ((newline (+ start span))
+         (flags (lambda (k)
+                  (let ((attributes (and (<= lead k) (< k (+ lead (length cells)))
+                                         (gdocs--cell-attributes (elt cells (- k lead))))))
+                    ;; Characters Org does not show keep their color and font.
+                    (if (null attributes)
+                        (gdocs--heading-look-text-flags t t)
+                      (gdocs--heading-look-text-flags
+                       (gdocs--code-style (car attributes)) (cdr attributes))))))
+         (runs nil))
+    (dotimes (k span)
+      (let ((sm (funcall flags k)))
+        (if (and runs (equal (nth 2 (car runs)) sm))
+            (setf (nth 1 (car runs)) (+ start k))
+          (push (list (+ start k) (+ start k) sm) runs))))
+    (append
+     (mapcar (lambda (run)
+               `((ty . "as") (st . "text") (si . ,(nth 0 run)) (ei . ,(nth 1 run))
+                 (sm . ,(nth 2 run))))
+             (nreverse runs))
+     `(((ty . "as") (st . "text") (si . ,newline) (ei . ,newline)
+        (sm . ,(gdocs--heading-look-text-flags)))
+       ((ty . "as") (st . "paragraph") (si . ,newline) (ei . ,newline)
+        (sm . ((ps_hd . ,level) ,@(gdocs--heading-look-paragraph-flags))))))))
 
 (defun gdocs--heading-id-command (newline id)
   "Return the command that gives the heading ending at NEWLINE the id ID.
