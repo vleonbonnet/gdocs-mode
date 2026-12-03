@@ -129,7 +129,7 @@ or otherwise indeterminate outcomes fail closed without a final hash baseline.
 Pull/render uses a structural spacing policy rather than rewriting the final
 text with a regular expression:
 
-- every Google Docs empty paragraph is one Org blank line, including empty paragraphs at the start and end of the document or tab;
+- every Google Docs empty paragraph is one Org blank line, including empty paragraphs at the start and end of the document or tab, except an empty last paragraph, the one the tab's final newline ends, which is not shown; a blank line added at the end of a tab adds an empty paragraph before that one;
 - between two entries one of which is a heading, `#+title:`, or `#+subtitle:`, one more blank line is padding: a heading directly after a paragraph has one blank line before it, and a heading after one empty paragraph has two;
 - one blank line before the next tab heading and before the generated `* Comments` heading is padding too;
 - empty paragraphs between source-code paragraphs remain empty source lines, and heading padding is never inserted inside a source block;

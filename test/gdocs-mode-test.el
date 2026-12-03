@@ -1086,6 +1086,24 @@ commented item and a link; `t.kid', a child of the original tab, is empty."
     (should (cl-every (lambda (command) (alist-get 'sm command))
                       (gdocs-test--commands-of plan "as")))))
 
+(ert-deftest gdocs-test-tab-appends-an-empty-last-paragraph ()
+  "An empty paragraph added at the end is followed by the final newline.
+An empty paragraph that ends a tab is not decoded, so the added empty
+paragraph must not take the final newline: it would not read back."
+  (dolist (case '(("Intro\nTail\n" 12 "\n") ("Intro\nTail" 11 "\n\n")))
+    (pcase-let* ((`(,body ,position ,text) case)
+                 (plan (gdocs-test--state-plan (gdocs-test--one-tab-state body)
+                                               "\nTail\n" "\nTail\n\n"))
+                 (result (gdocs-test--apply-commands body (plist-get plan :commands))))
+      (should (equal (car (plist-get plan :commands))
+                     `((ty . "is") (ibi . ,position) (s . ,text))))
+      (should (equal result "Intro\nTail\n\n"))
+      (should (equal (gdocs-dm-to-org
+                      (gdocs-dm-from-ops 1 "d" nil result
+                                         (list (gdocs-test--insert-op result))))
+                     "Intro\nTail\n\n"))
+      (should-not (gdocs--undefined-style-flags (plist-get plan :commands))))))
+
 (defun gdocs-test--two-item-state ()
   "Return a state whose tab ends with a two-item list and no final newline."
   (gdocs-test--one-tab-state

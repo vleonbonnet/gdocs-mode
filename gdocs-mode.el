@@ -8634,7 +8634,10 @@ it does not, the last paragraph's newline is inserted, and the old final
 newline, with the last paragraph's style, moves to the added text: the
 two styles are swapped back.  An EDIT with `:replace-end' adds
 paragraphs in place of the tab's last paragraphs, which another edit
-deletes first: the last added paragraph takes the final newline too."
+deletes first: the last added paragraph takes the final newline too.
+An empty paragraph that ends the tab is not decoded, see the doc-model
+commentary, so when the last added paragraph is empty, one more empty
+paragraph is added after it to take the final newline."
   (let* ((table (plist-get context :table))
          (body (plist-get context :body))
          (size (length body))
@@ -8647,7 +8650,11 @@ deletes first: the last added paragraph takes the final newline too."
          (position (if (and append-mode (not replace-end))
                        (1+ size)
                      (plist-get (aref table index) :start)))
-         (items (plist-get edit :add))
+         (items (let ((items (plist-get edit :add)))
+                  (if (and append-mode
+                           (zerop (length (plist-get (car (last items)) :cells))))
+                      (append items (list (list :paragraph '(:kind :blank) :cells [])))
+                    items)))
          (prefix (if unterminated "\n" ""))
          (text (concat prefix
                        (mapconcat (lambda (item) (concat (mapcar #'car (plist-get item :cells))))
