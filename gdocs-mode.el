@@ -1584,7 +1584,9 @@ anchor, so it is reported as a warning."
 (defvar gdocs--rate-limit-retry-delay)
 
 (defconst gdocs--tab-save-max-attempts 5
-  "Maximum /save attempts for one tab edit, counting throttled retries.")
+  "Maximum /save attempts for one tab edit, counting retries.
+A save rejected with HTTP 400 or 429, or whose token another client
+rotated, is retried when it left the document untouched.")
 
 (defun gdocs--tab-push-async (doc-id buf local-rev local-body state owner
                                      &optional fallback uploads planned-body)
@@ -1649,9 +1651,11 @@ LOCAL-BODY is what BUF must still hold."
              (gdocs--save-request-async
               doc-id (plist-get change :state) (plist-get plan :commands)
               (lambda (response err)
+                ;; HTTP 550 is not transient: Google refused the save
+                ;; itself, see `gdocs--save-error-description'.
                 (let ((transient
                        (or (and (listp err)
-                                (memq (plist-get err :http-code) '(400 550)))
+                                (memq (plist-get err :http-code) '(400 429)))
                            (and (null err)
                                 (gdocs--save-response-xsrf-token response)))))
                   (gdocs--fetch-edit-state-async
@@ -1687,20 +1691,25 @@ LOCAL-BODY is what BUF must still hold."
                                         (gdocs-pull-locally doc-id))))))))
                             ((and (eq outcome :untouched) transient
                                   (< n gdocs--tab-save-max-attempts))
-                             (gdocs-log 'info "/save throttled for tab %s (attempt %d); retrying"
-                                        tab-id n)
+                             (gdocs-log 'info "/save not committed for tab %s (%s, attempt %d); retrying"
+                                        tab-id (if err (gdocs--save-error-description err)
+                                                 "save token rotated")
+                                        n)
                              (run-with-timer
                               gdocs--rate-limit-retry-delay nil
                               (lambda () (unless done (attempt fresh (1+ n))))))
                             ((eq outcome :untouched)
                              (finish (format "tab save not committed: %s"
-                                             (or err "unacknowledged response"))))
+                                             (if err (gdocs--save-error-description err)
+                                               "unacknowledged response"))))
                             ((eq outcome :mismatch)
                              (finish (format "tab %s was saved but does not read back as pushed; pull and check it"
                                              tab-id)))
                             (t
                              (finish (format "tab save outcome unknown (%s); pull before retrying"
-                                             (or fetch-err err "unexpected remote state"))))))
+                                             (or fetch-err
+                                                 (and err (gdocs--save-error-description err))
+                                                 "unexpected remote state"))))))
                        (error (finish (error-message-string sig))))))))))))
       (catch 'gdocs--tab-push-handed-over
         (attempt state 1)))))
@@ -6709,7 +6718,8 @@ entity)."
     (nreverse ops)))
 
 (defun gdocs--emit-paragraph-style-op (kind level anchor pos)
-  "Emit an `as' paragraph op at POS for headings/title/subtitle, or nil."
+  "Emit an `as' paragraph op at POS for headings/title/subtitle, or nil.
+A heading id has no inherit flag, see `gdocs--style-keys-without-flag'."
   (let* ((hd (pcase kind
                (:title 100) (:subtitle 101)
                (:heading (and (integerp level) level))
@@ -6717,8 +6727,7 @@ entity)."
     (when hd
       (let ((sm `((ps_hd . ,hd) (ps_hd_i . :json-false))))
         (when (and anchor (not (string-empty-p anchor)))
-          (setq sm (append sm `((ps_hdid . ,anchor)
-                                (ps_hdid_i . :json-false)))))
+          (setq sm (append sm `((ps_hdid . ,anchor)))))
         `((ty . "as") (st . "paragraph") (si . ,pos) (ei . ,pos)
           (sm . ,sm))))))
 
@@ -9421,17 +9430,62 @@ into one, see `gdocs--visual-list-levels'."
       (dolist (pair pairs-in-mid) (link (nth (car pair) decoded) (nth (cdr pair) new))))
     map))
 
+(defconst gdocs--style-keys-without-flag
+  '((ts_tw . 400) (ts_ds) (ts_id) (ts_rtd)
+    (ps_hdid . "") (ps_ltr . t) (ps_rd . "") (ps_shd . :json-false))
+  "Text and paragraph style keys that have no `_i' inherit flag.
+Each entry is (KEY . RESET): RESET is the value that gives a character
+or paragraph the look it has when KEY is not set, or nil when it is not
+known.  /save refuses a whole save that names KEY_i with HTTP 550, error
+13, as it refuses any style key it does not know, so a key of this table
+is reset to RESET instead.  The Docs editor writes `ts_tw' 400 on the
+text it inserts, and `ps_ltr' t, `ps_rd' \"\" and `ps_shd' false on the
+paragraphs it pastes.")
+
 (defun gdocs--copied-sm (current source)
   "Return style SOURCE for a character whose style is now CURRENT.
 Every key CURRENT sets that SOURCE does not is reset to inherit, so the
-character ends up styled exactly like SOURCE."
+character ends up styled exactly like SOURCE.  A key that has no
+inherit flag gets its reset value from `gdocs--style-keys-without-flag'
+instead; a key with no known reset value refuses the push."
   (let ((sm (copy-alist source)))
     (dolist (entry current)
-      (let* ((base (string-remove-suffix "_i" (symbol-name (car entry))))
-             (flag (intern (concat base "_i"))))
-        (unless (or (assq (intern base) sm) (assq flag sm))
-          (push (cons flag t) sm))))
+      (let* ((base (intern (string-remove-suffix "_i" (symbol-name (car entry)))))
+             (flag (intern (concat (symbol-name base) "_i")))
+             (flagless (assq base gdocs--style-keys-without-flag)))
+        (unless (or (assq base sm) (assq flag sm))
+          (cond ((null flagless) (push (cons flag t) sm))
+                ((cdr flagless) (push (cons base (cdr flagless)) sm))
+                (t (user-error "gdocs: Push refused: new text would keep the style %s of the text before it, which gdocs-mode cannot reset; make this edit in Google Docs"
+                               base))))))
     sm))
+
+(defun gdocs--undefined-style-flags (commands)
+  "Return the inherit flags COMMANDS set that Google does not define.
+They are the KEY_i of the keys in `gdocs--style-keys-without-flag', in
+the style operations of COMMANDS, inside `mlti' groups and tab
+namespaces too."
+  (let ((found nil))
+    (cl-labels ((walk (command)
+                  (pcase (alist-get 'ty command)
+                    ("mlti" (mapc #'walk (alist-get 'mts command)))
+                    ("nm" (walk (alist-get 'nmc command)))
+                    ("as" (dolist (entry (alist-get 'sm command))
+                            (let ((name (symbol-name (car entry))))
+                              (when (and (string-suffix-p "_i" name)
+                                         (assq (intern (string-remove-suffix "_i" name))
+                                               gdocs--style-keys-without-flag))
+                                (cl-pushnew (car entry) found))))))))
+      (mapc #'walk commands))
+    (nreverse found)))
+
+(defun gdocs--check-save-style-flags (commands)
+  "Refuse to send COMMANDS when they set an inherit flag Google does not define.
+/save refuses such a save with HTTP 550, error 13, which says nothing of
+the cause, see `gdocs--style-keys-without-flag'."
+  (when-let* ((flags (gdocs--undefined-style-flags commands)))
+    (user-error "gdocs: Push refused before sending: the save sets %s, which Google Docs does not define and refuses; this is a gdocs-mode bug, report it with the output of M-x gdocs-debug-push-state"
+                (mapconcat #'symbol-name flags ", "))))
 
 (defun gdocs--entity-commands (cells position)
   "Return the `ae' and `te' operations of the entities CELLS create.
@@ -9715,16 +9769,14 @@ Google accepts a heading id only on its own in a paragraph style."
 
 (defun gdocs--copied-paragraph-sm (current source)
   "Return paragraph style SOURCE for a newline whose style is now CURRENT.
-Like `gdocs--copied-sm', except for the keys Google gives no `_i' flag:
-a heading level is reset to 0, normal text, and a heading id that SOURCE
-does not set is cleared with an empty string."
+Like `gdocs--copied-sm', which also clears a heading id that SOURCE does
+not set, see `gdocs--style-keys-without-flag'.  Google accepts
+`ps_hd_i' but ignores it, so a heading level that SOURCE does not set
+is reset to 0, normal text."
   (let ((sm (seq-remove (lambda (entry) (memq (car entry) '(ps_hd_i ps_hdid_i)))
                         (gdocs--copied-sm current source))))
     (when (and (assq 'ps_hd current) (not (assq 'ps_hd source)))
       (push '(ps_hd . 0) sm))
-    (when (and (assq 'ps_hdid current) (not (assq 'ps_hdid source)))
-      (setq sm (assq-delete-all 'ps_hdid sm))
-      (push '(ps_hdid . "") sm))
     sm))
 
 (defun gdocs--surgical-remove-commands (edit context)
@@ -11748,13 +11800,37 @@ return raw length and let the caller decide whether to subtract."
     s))
 
 ;; Custom error so callers can distinguish a structured /save rejection
-;; from a generic error. Data shape: (HTTP-CODE ERR-CODE DI BODY).
-;; ERR-CODE 13 with a `di' counter is the throttle/abuse signal we
-;; observed across all 550 responses; other values would indicate a
-;; different rejection class.
+;; from a generic error. Data shape: (:http-code :err-code :di :body).
+;; HTTP 550 with ERR-CODE 13 is not a throttle: /save refuses a request
+;; it cannot apply that way, see `gdocs--save-error-description'.
 (define-error 'gdocs-save-rejected "gdocs /save returned an error")
 (define-error 'gdocs-save-post-dispatch-failed
               "gdocs /save failed after dispatch")
+
+(defun gdocs--save-error-description (err)
+  "Return what the /save error ERR means, as a sentence fragment.
+ERR is the plist (:http-code :err-code :di :body) of a rejected save,
+or a string.  HTTP 550 means /save refused the request itself: the
+Docs editor treats it as a client error and never retries it, unlike
+HTTP 429 and most other 5xx codes, and the same request is refused
+again.  An empty save, a position past the final newline, or a style
+key Google does not define each get 550 with error 13 at once.  `di'
+is how long the server took, in milliseconds, not a counter."
+  (cond
+   ((not (listp err)) (format "%s" err))
+   ((eql (plist-get err :http-code) 550)
+    (format "Google Docs refused the save as invalid (HTTP 550, error %s), so nothing was saved and a retry would be refused too; this is a gdocs-mode bug, report it with the output of M-x gdocs-debug-push-state"
+            (plist-get err :err-code)))
+   ((eql (plist-get err :http-code) 429)
+    "Google Docs is limiting the rate of saves (HTTP 429)")
+   (t (format "/save rejected (HTTP %s, error %s)"
+              (plist-get err :http-code) (plist-get err :err-code)))))
+
+(defun gdocs--save-failure-message (failure)
+  "Return the message of FAILURE, a signal from a /save request."
+  (if (eq (car-safe failure) 'gdocs-save-rejected)
+      (gdocs--save-error-description (cdr failure))
+    (error-message-string failure)))
 
 (defun gdocs--parse-save-error-body (body)
   "Extract (ERR-CODE . DI) from a /save error response BODY, or (nil . nil).
@@ -11840,17 +11916,18 @@ that causes intermittent code-13 rejections from /save."
 
 (defconst gdocs--inter-region-delay 3
   "Seconds to sleep between regions of a multi-region in-place push.
-Multi-region pushes hit the /save endpoint 2× per region (ds + is). Doing
-4+ saves back-to-back triggers HTTP 550 rate limiting whose cooldown is
-longer than `gdocs--rate-limit-retry-delay'. Spacing regions avoids the
-burst budget entirely and keeps the push reliable.")
+Multi-region pushes hit the /save endpoint 2× per region (ds + is).
+Spacing the regions keeps such a push from sending its saves in one
+burst.  A burst was once thought to cause HTTP 550, but twelve saves
+sent back to back all succeed; 550 means an invalid save, see
+`gdocs--save-error-description'.")
 
 (defconst gdocs--rate-limit-retry-delay 3
-  "Seconds to wait before retrying a /save POST that returned HTTP 550.
-Short enough to recover from transient load-balancer blips, long enough
-not to hammer Google's throttle further.  A 550 / err 13 on every save
-of a session is not a throttle: it is a SID the endpoint refuses (see
-`gdocs--session-sid-valid-p').")
+  "Seconds to wait before retrying a /save POST that Google rate limited.
+That is HTTP 429, see `gdocs--throttle-error-p'.  Short enough to
+recover from a transient limit, long enough not to hammer it.  HTTP 550
+is never retried: Google refused the save itself, see
+`gdocs--save-error-description'.")
 
 (defvar gdocs--session-sid nil
   "Persistent session SID, shared across all /save calls from this client.
@@ -11882,6 +11959,7 @@ STATE is the plist from `gdocs--fetch-edit-state'.  COMMANDS is a list
 of OT ops (alists). Returns parsed JSON response (XSSI-stripped)."
   (when (plist-get state :tabs)
     (user-error "gdocs: multi-tab saves require a selected tab state"))
+  (gdocs--check-save-style-flags commands)
   (let* ((token (plist-get state :token))
          (ouid (plist-get state :ouid))
          (rev (plist-get state :revision))
@@ -12005,7 +12083,8 @@ status code parsed from `-w %{http_code}', or nil. The sentinel can run
 before that output is read, so the status line of the dumped headers
 stands in for it, see `gdocs--curl-header-status'. ERR is a short
 human-readable string on curl-side failure, otherwise nil. Caller decides
-how to interpret HTTP-CODE (e.g. 550 is a /save throttle, not a hard error).
+how to interpret HTTP-CODE (e.g. 550 is a refused /save request, see
+`gdocs--save-error-description').
 
 BODY is text sent as UTF-8.  BODY-FILE, when non-nil, names a file whose
 bytes are sent unchanged instead; it is never deleted.  When
@@ -13236,6 +13315,7 @@ on a synthetic (gdocs-save-rejected . ERR) signal data shape.
 On curl error, ERR is a string."
   (when (plist-get state :tabs)
     (user-error "gdocs: multi-tab saves require a selected tab state"))
+  (gdocs--check-save-style-flags commands)
   (let* ((token (plist-get state :token))
          (ouid (plist-get state :ouid))
          (rev (plist-get state :revision))
@@ -13690,7 +13770,7 @@ an explicit retry policy such as the bounded throttle retry."
     (:retry
      (if retryable
          (user-error
-          "gdocs: /save remained throttled after %d attempts; no operation was committed"
+          "gdocs: /save remained rate limited after %d attempts; no operation was committed"
           attempt)
        (user-error "gdocs: save was not committed: %s" failure)))
     (_
@@ -13781,11 +13861,10 @@ the current one and the request may be retried with it."
       (and er-cell (nth 4 er-cell)))))
 
 (defun gdocs--async-throttle-error-p (err)
-  "Return non-nil when async ERR has the structured throttle shape."
+  "Return non-nil when async ERR is a rate-limited save, HTTP 429.
+See `gdocs--throttle-error-p'."
   (and (listp err)
-       (= (or (plist-get err :http-code) 0) 550)
-       (= (or (plist-get err :err-code) 0) 13)
-       (plist-get err :di)))
+       (eql (plist-get err :http-code) 429)))
 
 (defun gdocs--run-op-result-async-verify-save
     (doc-id plan delay callback &optional body-only)
@@ -13913,12 +13992,7 @@ the current one and the request may be retried with it."
                               (and (listp err)
                                    (= (or (plist-get err :http-code) 0) 400)
                                    (= (or (plist-get err :err-code) 0) 3))))
-               (failure
-                (if (listp err)
-                    (format "/save rejected (http %s err %s)"
-                            (plist-get err :http-code)
-                            (plist-get err :err-code))
-                  (format "%s" err))))
+               (failure (gdocs--save-error-description err)))
           (when retryable
             (gdocs-log
              'warn
@@ -14618,16 +14692,14 @@ Use this if Google has marked the current SID bad (rare)."
     (message "gdocs session reset")))
 
 (defun gdocs--throttle-error-p (err)
-  "Return non-nil if ERR is a `gdocs-save-rejected' with the throttle shape.
-Throttle signature observed empirically: HTTP 550, err-code 13, plus a
-`di' counter. ERR's data must be a plist (the format emitted by
-`gdocs--curl-post' on non-2xx)."
+  "Return non-nil if ERR is a `gdocs-save-rejected' for a rate-limited save.
+That is HTTP 429, which the Docs editor retries.  HTTP 550 is not a
+throttle: it refuses the save itself, see `gdocs--save-error-description'.
+ERR's data must be a plist (the format emitted by `gdocs--curl-post' on
+non-2xx)."
   (and (consp err)
        (eq (car err) 'gdocs-save-rejected)
-       (let ((data (cdr err)))
-         (and (= (or (plist-get data :http-code) 0) 550)
-              (= (or (plist-get data :err-code) 0) 13)
-              (plist-get data :di)))))
+       (eql (plist-get (cdr err) :http-code) 429)))
 
 (defun gdocs--run-op-result (doc-id state intent-or-op)
   "Run a high-level push intent synchronously and return a result plist.
@@ -14661,8 +14733,8 @@ operation."
                (when retryable
                  (gdocs-log
                   'warn
-                  "/save rejected (err 13, di %s) attempt %d, verifying in %ds"
-                  (plist-get (cdr failure) :di) attempt
+                  "%s, attempt %d, verifying in %ds"
+                  (gdocs--save-failure-message failure) attempt
                   gdocs--rate-limit-retry-delay)
                  (sleep-for gdocs--rate-limit-retry-delay))
                (let ((fresh-state
@@ -14671,7 +14743,7 @@ operation."
                         (error
                          (user-error
                           "gdocs: ambiguous save outcome after %s; state refetch failed: %s"
-                          (error-message-string failure)
+                          (gdocs--save-failure-message failure)
                           (error-message-string fetch-sig))))))
                  (pcase (gdocs--push-classify-refetched-state
                          doc-id fresh-state plan body-only)
@@ -14684,11 +14756,11 @@ operation."
                     (if (and retryable (< attempt 2))
                         (setq current-state fresh-state)
                       (gdocs--push-save-outcome-error
-                       :retry (error-message-string failure)
+                       :retry (gdocs--save-failure-message failure)
                        retryable attempt)))
                    (outcome
                     (gdocs--push-save-outcome-error
-                     outcome (error-message-string failure)
+                     outcome (gdocs--save-failure-message failure)
                      retryable attempt))))))
           (condition-case err
               (let ((response

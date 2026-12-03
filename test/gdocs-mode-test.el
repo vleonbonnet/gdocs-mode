@@ -828,7 +828,7 @@ as its body: stdout was empty when the sentinel ran."
                      (should (equal (plist-get st :tab-id) "t.child"))
                      (should (= (length commands) 1))
                      (if (= saves 1)
-                         (funcall cb nil '(:http-code 550 :err-code 13 :di 1))
+                         (funcall cb nil '(:http-code 429 :err-code 8 :di 1))
                        (funcall cb '((metadata (serverRevision . 7))
                                      (revisionRanges (8 8)))
                                 nil))))
@@ -844,6 +844,50 @@ as its body: stdout was empty when the sentinel ran."
       (should released)
       (should (= saves 2))
       (should (equal (gdocs--top-property-value "GDOC_REVISION") "8")))))
+
+(ert-deftest gdocs-test-tab-push-reports-refused-save-without-retry ()
+  "A tab save refused with HTTP 550 is reported once and not retried.
+The Docs editor treats 550 as a client error: the same save is refused
+again, so a retry would only repeat it."
+  (let* ((gdocs--rate-limit-retry-delay 0)
+         (before (gdocs-test--tab-state-with-child 7 "Child body\n"))
+         (body (nth 2 (gdocs--parse-pull-body
+                       (cdr (gdocs--ot-decode-pipeline
+                             "d" (gdocs-test--tab-html) before)))))
+         (marker ":GDOC_TAB: t.child\n:END:\n")
+         (start (+ (string-match (regexp-quote marker) body) (length marker)))
+         (edited (concat (substring body 0 start) "Child body probe\n"
+                         (substring body (+ start (length "Child body\n")))))
+         (saves 0) (released nil) (logged nil))
+    (with-temp-buffer
+      (org-mode)
+      (insert ":PROPERTIES:\n:GDOC_ID: d\n:GDOC_REVISION: 7\n:GDOC_TABS: 4\n:END:\n#+title: t\n\n"
+              edited)
+      (let ((local (gdocs--buffer-body-as-plain)))
+        (cl-letf (((symbol-function 'gdocs--save-request-async)
+                   (lambda (_d _st _commands cb)
+                     (cl-incf saves)
+                     (funcall cb nil '(:http-code 550 :err-code 13 :di 55 :body ""))))
+                  ((symbol-function 'gdocs--fetch-edit-state-async)
+                   (lambda (_d cb) (funcall cb before nil)))
+                  ((symbol-function 'run-with-timer)
+                   (lambda (_s _r f &rest _) (funcall f)))
+                  ((symbol-function 'gdocs-log)
+                   (lambda (level format-string &rest args)
+                     (push (cons level (apply #'format format-string args)) logged)))
+                  ((symbol-function 'gdocs--sync-release)
+                   (lambda (_o) (setq released t))))
+          (gdocs--tab-push-async "d" (current-buffer) "7" local before 'owner)))
+      (should released)
+      (should (= saves 1))
+      (should (equal (gdocs--top-property-value "GDOC_REVISION") "7"))
+      (should (seq-some (lambda (entry)
+                          (and (eq (car entry) 'warn)
+                               (string-match-p "tab save not committed: Google Docs refused the save as invalid (HTTP 550, error 13)"
+                                               (cdr entry))))
+                        logged))
+      (should-not (seq-some (lambda (entry) (string-match-p "retrying" (cdr entry)))
+                            logged)))))
 
 (ert-deftest gdocs-test-tab-push-plans-end-deletion-and-restyle ()
   "Deleting at the end of a tab is planned; added emphasis restyles in place."
@@ -1345,7 +1389,101 @@ A link also points to an id that no heading has yet."
     (should (equal (alist-get 'ps_hd sm) 0))
     (should (equal (alist-get 'ps_hdid sm) ""))
     (should (eq (alist-get 'ps_il_i sm) t))
-    (should-not (assq 'ps_hd_i sm))))
+    (should-not (assq 'ps_hd_i sm))
+    (should-not (assq 'ps_hdid_i sm))))
+
+(ert-deftest gdocs-test-copied-sm-resets-text-weight-without-flag ()
+  "Text weight has no `_i' flag, so copying a style resets it to 400.
+/save refuses a whole save that names `ts_tw_i'.  CURRENT is the style
+of pasted text, SOURCE nil as for new text with a style the document
+does not have yet."
+  (let ((sm (gdocs--copied-sm '((ts_tw . 400) (ts_bd . :json-false) (ts_bd_i . t)
+                                (ts_ff . "Arial") (ts_ff_i . t))
+                              nil)))
+    (should (equal (alist-get 'ts_tw sm) 400))
+    (should-not (assq 'ts_tw_i sm))
+    (should (eq (alist-get 'ts_bd_i sm) t))
+    (should (eq (alist-get 'ts_ff_i sm) t))
+    (should-not (gdocs--undefined-style-flags
+                 `(((ty . "as") (st . "text") (si . 1) (ei . 1) (sm . ,sm)))))))
+
+(ert-deftest gdocs-test-copied-sm-keeps-source-text-weight ()
+  "A text weight that SOURCE sets is kept, not reset."
+  (should (equal (alist-get 'ts_tw (gdocs--copied-sm '((ts_tw . 400)) '((ts_tw . 700))))
+                 700)))
+
+(ert-deftest gdocs-test-copied-sm-refuses-flagless-key-without-reset ()
+  "A style with no `_i' flag and no known reset value refuses the push."
+  (should-error (gdocs--copied-sm '((ts_rtd . "x")) nil) :type 'user-error))
+
+(ert-deftest gdocs-test-append-new-style-sends-no-undefined-flag ()
+  "New text whose style the document lacks resets text weight to 400.
+Inline code and a link have no source in the document, so their style
+starts from the pasted style before them, which sets `ts_tw'."
+  (let* ((state (gdocs-test--one-tab-state
+                 "Typed text.\nPasted text.\n"
+                 '(((ty . "as") (st . "text") (si . 25) (ei . 25)
+                    (sm (ts_tw . 400) (ts_bd . :json-false) (ts_bd_i . :json-false))))))
+         (plan (gdocs-test--state-plan
+                state "Pasted text.\n"
+                "Pasted text.\n\nNew ~code~ and [[https://example.com][a link]].\n"))
+         (texts (gdocs-test--commands-of plan "as" "text")))
+    (should texts)
+    (should-not (gdocs--undefined-style-flags (plist-get plan :commands)))
+    (dolist (command texts)
+      (should (equal (alist-get 'ts_tw (alist-get 'sm command)) 400)))))
+
+(ert-deftest gdocs-test-heading-style-op-sets-no-heading-id-flag ()
+  "A full replacement sets a heading id without `ps_hdid_i', which /save refuses."
+  (let ((sm (alist-get 'sm (gdocs--emit-paragraph-style-op :heading 2 "h.abc" 5))))
+    (should (equal (alist-get 'ps_hd sm) 2))
+    (should (equal (alist-get 'ps_hdid sm) "h.abc"))
+    (should-not (assq 'ps_hdid_i sm))))
+
+(ert-deftest gdocs-test-undefined-style-flags-found-in-groups ()
+  "Undefined flags are found inside `mlti' groups and tab namespaces."
+  (should (equal (gdocs--undefined-style-flags
+                  '(((ty . "mlti")
+                     (mts . [((ty . "is") (ibi . 1) (s . "x"))
+                             ((ty . "as") (st . "text") (si . 1) (ei . 1)
+                              (sm (ts_tw_i . t) (ts_bd_i . t)))]))
+                    ((ty . "nm") (nmr . ["ksm" "t.kid"])
+                     (nmc . ((ty . "as") (st . "paragraph") (si . 2) (ei . 2)
+                             (sm (ps_hdid_i . :json-false) (ps_al_i . t)))))))
+                 '(ts_tw_i ps_hdid_i)))
+  (should-not (gdocs--undefined-style-flags
+               '(((ty . "as") (st . "text") (si . 1) (ei . 1)
+                  (sm (ts_tw . 400) (ts_lsp_i . t) (ts_fs_i . t)))))))
+
+(ert-deftest gdocs-test-save-refuses-undefined-style-flag-before-sending ()
+  "A save naming an undefined flag is refused without a request."
+  (let ((state '(:revision 3 :token "token" :ouid "ouid"))
+        (commands '(((ty . "as") (st . "text") (si . 1) (ei . 1) (sm (ts_tw_i . t)))))
+        (sent nil))
+    (cl-letf (((symbol-function 'gdocs--curl-async)
+               (lambda (&rest _) (setq sent t)))
+              ((symbol-function 'gdocs--curl-post)
+               (lambda (&rest _) (setq sent t))))
+      (let ((err (should-error (gdocs--save-request-async "d" state commands #'ignore)
+                               :type 'user-error)))
+        (should (string-match-p "ts_tw_i" (error-message-string err))))
+      (should-error (gdocs--save-request "d" state commands) :type 'user-error))
+    (should-not sent)))
+
+(ert-deftest gdocs-test-refused-save-is-not-a-throttle ()
+  "HTTP 550 refuses the save itself; only HTTP 429 is a throttle."
+  (let ((refused '(:http-code 550 :err-code 13 :di 50 :body ""))
+        (limited '(:http-code 429 :err-code 8 :di 1 :body "")))
+    (should-not (gdocs--throttle-error-p (cons 'gdocs-save-rejected refused)))
+    (should-not (gdocs--async-throttle-error-p refused))
+    (should (gdocs--throttle-error-p (cons 'gdocs-save-rejected limited)))
+    (should (gdocs--async-throttle-error-p limited))
+    (should (string-match-p "refused the save as invalid (HTTP 550, error 13)"
+                            (gdocs--save-error-description refused)))
+    (should (string-match-p "nothing was saved" (gdocs--save-error-description refused)))
+    (should (string-match-p "HTTP 429" (gdocs--save-error-description limited)))
+    (should (equal (gdocs--save-failure-message (cons 'gdocs-save-rejected refused))
+                   (gdocs--save-error-description refused)))))
 
 (defun gdocs-test--indented-list-state ()
   "Return a state where a second list starts at the first list's second level."
@@ -8265,7 +8403,7 @@ used."
                  (push commands sent)
                  (if (= save-count 1)
                      (signal 'gdocs-save-rejected
-                             '(:http-code 550 :err-code 13 :di 1))
+                             '(:http-code 429 :err-code 8 :di 1))
                    '((metadata . ((serverRevision . 2)))))))
               ((symbol-function 'gdocs--fetch-edit-state)
                (lambda (_doc)
@@ -8312,7 +8450,7 @@ used."
                (lambda (&rest _args)
                  (cl-incf save-count)
                  (signal 'gdocs-save-rejected
-                         '(:http-code 550 :err-code 13 :di 1))))
+                         '(:http-code 429 :err-code 8 :di 1))))
               ((symbol-function 'gdocs--fetch-edit-state)
                (lambda (_doc) changed)))
       (condition-case err
@@ -8337,7 +8475,7 @@ used."
                (lambda (&rest _args)
                  (cl-incf save-count)
                  (signal 'gdocs-save-rejected
-                         '(:http-code 550 :err-code 13 :di 1))))
+                         '(:http-code 429 :err-code 8 :di 1))))
               ((symbol-function 'gdocs--fetch-edit-state)
                (lambda (_doc) committed)))
       (should (= (gdocs--run-op "synthetic" state intent) 2)))
@@ -8372,7 +8510,7 @@ used."
                (lambda (&rest _args)
                  (cl-incf save-count)
                  (signal 'gdocs-save-rejected
-                         '(:http-code 550 :err-code 13 :di 1))))
+                         '(:http-code 429 :err-code 8 :di 1))))
               ((symbol-function 'gdocs--fetch-edit-state)
                (lambda (_doc) image-state)))
       (condition-case err
@@ -8406,7 +8544,7 @@ used."
                  (cl-incf save-count)
                  (if (= save-count 1)
                      (funcall callback nil
-                              '(:http-code 550 :err-code 13 :di 1))
+                              '(:http-code 429 :err-code 8 :di 1))
                    (funcall callback
                             '((metadata . ((serverRevision . 2))))
                             nil))))
@@ -8425,6 +8563,40 @@ used."
     (should (= callback-count 1))
     (should (= callback-revision 2))
     (should-not callback-error)))
+
+(ert-deftest gdocs-test-async-refused-save-is-reported-not-retried ()
+  "An intent whose save Google refuses with HTTP 550 fails once with the reason."
+  (let* ((gdocs--rate-limit-retry-delay 0)
+         (state (gdocs-test--push-state 1 "A" "A"))
+         (refetched (gdocs-test--push-state 1 "A" "A"))
+         (intent
+          (gdocs--make-push-intent
+           state "A!" "A"
+           (lambda (fresh-state fresh-body)
+             (gdocs--push-insert-plan
+              fresh-state fresh-body "!" :append))))
+         (save-count 0)
+         (callback-count 0)
+         (callback-error nil))
+    (cl-letf (((symbol-function 'run-with-timer)
+               (lambda (_delay _repeat function &rest args)
+                 (apply function args)))
+              ((symbol-function 'gdocs--save-request-async)
+               (lambda (_doc _state _commands callback)
+                 (cl-incf save-count)
+                 (funcall callback nil '(:http-code 550 :err-code 13 :di 50 :body ""))))
+              ((symbol-function 'gdocs--fetch-edit-state-async)
+               (lambda (_doc callback)
+                 (funcall callback refetched nil))))
+      (gdocs--run-op-async
+       "synthetic" state intent
+       (lambda (_revision err)
+         (cl-incf callback-count)
+         (setq callback-error err))))
+    (should (= save-count 1))
+    (should (= callback-count 1))
+    (should (string-match-p "save was not committed: Google Docs refused the save as invalid (HTTP 550, error 13)"
+                            callback-error))))
 
 (ert-deftest gdocs-test-post-dispatch-lost-response-after-commit-confirms ()
   "A lost response is confirmed from fresh state without replaying the save."
@@ -8646,7 +8818,7 @@ used."
     (cl-letf (((symbol-function 'gdocs--save-request-async)
                (lambda (_doc _state _commands callback)
                  (funcall callback nil
-                          '(:http-code 550 :err-code 13 :di 1))))
+                          '(:http-code 429 :err-code 8 :di 1))))
               ((symbol-function 'run-with-timer)
                (lambda (&rest _args)
                  (error "synthetic timer setup failure"))))
@@ -8673,7 +8845,7 @@ used."
     (cl-letf (((symbol-function 'gdocs--save-request-async)
                (lambda (_doc _state _commands callback)
                  (funcall callback nil
-                          '(:http-code 550 :err-code 13 :di 1))))
+                          '(:http-code 429 :err-code 8 :di 1))))
               ((symbol-function 'run-with-timer)
                (lambda (_delay _repeat function &rest _args)
                  (setq timer-function function)))
@@ -8935,7 +9107,7 @@ used."
                  (push commands commands-seen)
                  (if (= save-count 1)
                      (signal 'gdocs-save-rejected
-                             '(:http-code 550 :err-code 13 :di 1))
+                             '(:http-code 429 :err-code 8 :di 1))
                    '((metadata . ((serverRevision . 2)))))))
               ((symbol-function 'gdocs--fetch-edit-state)
                (lambda (_doc) refetched))
@@ -9330,7 +9502,7 @@ used."
                  (cl-incf save-count)
                  (if (= save-count 1)
                      (signal 'gdocs-save-rejected
-                             '(:http-code 550 :err-code 13 :di 1))
+                             '(:http-code 429 :err-code 8 :di 1))
                    '((metadata . ((serverRevision . 2)))))))
               ((symbol-function 'gdocs--fetch-edit-state)
                (lambda (_doc) fresh))
