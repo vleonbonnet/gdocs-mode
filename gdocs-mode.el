@@ -2297,8 +2297,12 @@ Identifiers, payloads, and raw operation shapes are intentionally omitted."
        (gdocs-dm-paragraphs doc))))
 
 (defun gdocs-dm-make-run (text &optional styles link)
-  "Build a run with TEXT and optional STYLES (list of keywords) and LINK."
+  "Build a run with TEXT and optional STYLES (list of keywords) and LINK.
+A link run has no `:underline': Google Docs underlines every link, so the
+underline is part of the link's look, see `gdocs--link-look', and Org
+does not show it."
   (let ((r (list :text text)))
+    (when link (setq styles (remq :underline styles)))
     (when styles (setq r (plist-put r :styles styles)))
     (when link (setq r (plist-put r :link link)))
     r))
@@ -3323,8 +3327,11 @@ and list levels it saves, which is the spacing text has without it."
    :preserve-untouched t :refuse-push nil
    :push-policy :allow-if-untouched))
 
-(defun gdocs--scan-text-style-modifier (op sm)
-  "Return reports for unknown or non-round-trippable text modifier SM."
+(defun gdocs--scan-text-style-modifier (op sm &optional linked)
+  "Return reports for unknown or non-round-trippable text modifier SM.
+LINKED is non-nil when all the text OP styles is in a link, whose color
+`gdocs--link-color' is then the look of the link, see
+`gdocs--link-look'."
   (append
    (mapcar
     (lambda (key)
@@ -3336,15 +3343,19 @@ and list levels it saves, which is the spacing text has without it."
        :push-policy :allow-if-untouched))
     (gdocs--capability-unknown-style-keys
      sm gdocs--capability-known-text-style-keys))
-   (gdocs--scan-text-style-values op sm)))
+   (gdocs--scan-text-style-values op sm linked)))
 
-(defun gdocs--scan-text-style-values (op sm)
-  "Return reports for non-round-trippable semantic values in text SM."
+(defun gdocs--scan-text-style-values (op sm &optional linked)
+  "Return reports for non-round-trippable semantic values in text SM.
+When LINKED, the link color is supported, see
+`gdocs--scan-text-style-modifier'."
   (when (listp sm)
     (cl-loop for (key . policy) in gdocs--capability-text-style-key-policy
              for entry = (assq key sm)
              when (and entry
                        (not (eq policy :explicitness))
+                       (not (and linked (eq key 'ts_fgc2)
+                                 (gdocs--link-color-p (cdr entry))))
                        (not (gdocs--capability-text-style-value-supported-p
                              key (cdr entry))))
              collect
@@ -3594,8 +3605,38 @@ position, used to validate heading anchors that arrive in a separate op."
          (gdocs--capability-number-equal-p value 0)))
     (_ t)))
 
-(defun gdocs--scan-paragraph-style-values (op sm para-attrs)
-  "Return reports for non-round-trippable semantic values in paragraph SM."
+(defun gdocs--list-item-indent (nest)
+  "Return the explicit paragraph indent of a list item at level NEST.
+It is the indent the level of a list gdocs-mode writes, see
+`gdocs--emit-list-defs': text at 36 points per level, the bullet 18
+points before it.  The Docs editor writes it on each list item, and a
+list item without it shows no hanging indent."
+  `((ps_il . ,(float (* 36 (1+ nest)))) (ps_il_i . :json-false)
+    (ps_ifl . ,(float (+ 18 (* 36 nest)))) (ps_ifl_i . :json-false)))
+
+(defun gdocs--list-indent-supported-p (op key value body lists)
+  "Return non-nil when indent KEY of VALUE, set by OP, is a list item's indent.
+Every paragraph whose newline in BODY falls in OP's range must be a list
+item, see LISTS, the list style of each position, and VALUE the indent
+`gdocs--list-item-indent' gives its level.  A full replacement writes
+that indent again."
+  (let ((si (alist-get 'si op)) (ei (alist-get 'ei op)) (found nil))
+    (and (integerp si) (integerp ei) (numberp value)
+         (cl-loop for pos from (max si 1) to (min ei (length body))
+                  always (or (/= (aref body (1- pos)) ?\n)
+                             (let ((sm (aref lists (1- pos))))
+                               (setq found t)
+                               (and (alist-get 'ls_id sm)
+                                    (gdocs--capability-number-equal-p
+                                     value (alist-get key (gdocs--list-item-indent
+                                                           (or (alist-get 'ls_nest sm) 0))))))))
+         found)))
+
+(defun gdocs--scan-paragraph-style-values (op sm para-attrs &optional list-indent-ok)
+  "Return reports for non-round-trippable semantic values in paragraph SM.
+LIST-INDENT-OK, called with OP, a key and its value, returns non-nil for
+the indent of list items that their list level gives, see
+`gdocs--list-indent-supported-p'."
   (when (listp sm)
     (let* ((si (alist-get 'si op))
            (attrs (cdr (assq si para-attrs))))
@@ -3603,6 +3644,8 @@ position, used to validate heading anchors that arrive in a separate op."
                for entry = (assq key sm)
                when (and entry
                          (not (eq policy :explicitness))
+                         (not (and list-indent-ok (memq key '(ps_il ps_ifl))
+                                   (funcall list-indent-ok op key (cdr entry))))
                          (not (gdocs--paragraph-style-value-supported-p
                                key (cdr entry) attrs)))
                collect
@@ -3742,11 +3785,21 @@ This scanner records only capability metadata and short explanations. It
 never copies an operation, style payload, URL, or entity contents into a
 report. Inline image reports are produced by
 `gdocs--decode-inline-objects'."
-  (let ((reports nil)
-        (attachments (make-hash-table :test #'equal))
-        (list-entity-counts (make-hash-table :test #'equal))
-        (para-attrs (gdocs--decode-para-attrs ops))
-        (list-binding-ranges (gdocs--list-entity-binding-ranges ops body)))
+  (let* ((reports nil)
+         (attachments (make-hash-table :test #'equal))
+         (list-entity-counts (make-hash-table :test #'equal))
+         (para-attrs (gdocs--decode-para-attrs ops))
+         (list-binding-ranges (gdocs--list-entity-binding-ranges ops body))
+         (size (1+ (length (or body ""))))
+         (links (gdocs--ot-style-vector ops size "link"))
+         (lists (gdocs--ot-style-vector ops size "list"))
+         (linked (lambda (op)
+                   (let ((si (alist-get 'si op)) (ei (alist-get 'ei op)))
+                     (and (integerp si) (integerp ei) (<= 1 si ei) (<= ei size)
+                          (cl-loop for pos from si to ei
+                                   always (gdocs--sm-link-url (aref links (1- pos))))))))
+         (list-indent-ok (lambda (op key value)
+                           (gdocs--list-indent-supported-p op key value body lists))))
     (setq reports (gdocs--list-nesting-sequence-reports ops body))
     ;; Collect attachment positions first so an unknown entity can carry a
     ;; useful range when Google supplied a `te' operation for it.
@@ -3951,7 +4004,7 @@ report. Inline image reports are produced by
                        :refuse-push t)
                       reports))
                ((equal style "text")
-                (dolist (report (gdocs--scan-text-style-modifier op sm))
+                (dolist (report (gdocs--scan-text-style-modifier op sm (funcall linked op)))
                   (push report reports)))
                ((equal style "paragraph")
                 (dolist (key (gdocs--capability-unknown-style-keys
@@ -3965,7 +4018,7 @@ report. Inline image reports are produced by
                          :push-policy :allow-if-untouched)
                         reports))
                 (dolist (report (gdocs--scan-paragraph-style-values
-                                 op sm para-attrs))
+                                 op sm para-attrs list-indent-ok))
                   (push report reports)))
                ((and (equal style "list") (listp sm) (null (alist-get 'ls_id sm)))
                 ;; A binding without a list id, null or dropped, takes the
@@ -6731,6 +6784,45 @@ ts_* key."
               do (setq out (plist-put out k t))
               finally return out))))
 
+;; A new paragraph has no paragraph style of its own.  Google then gives
+;; each property its default value, not the value of the paragraph's named
+;; style: a heading has no space above it and a list item no hanging
+;; indent.  The Docs editor gives each paragraph it makes inherit flags.
+(defconst gdocs--paragraph-inherit-flags
+  '((ps_al_i . t) (ps_awao_i . t) (ps_bb_i . t) (ps_bbtw_i . t) (ps_bl_i . t)
+    (ps_br_i . t) (ps_bt_i . t) (ps_ifl_i . t) (ps_il_i . t) (ps_ir_i . t)
+    (ps_klt_i . t) (ps_kwn_i . t) (ps_ls_i . t) (ps_lslm_i . t) (ps_pbb_i . t)
+    (ps_sa_i . t) (ps_sb_i . t) (ps_sd_i . t) (ps_sm_i . t))
+  "The paragraph style the Docs editor gives a new paragraph.
+Every property inherits from the paragraph's named style, as in the
+first command of every new document.")
+
+(defun gdocs--new-paragraph-sm (&optional nest sm)
+  "Return the paragraph style of a new paragraph, as the Docs editor writes it.
+It is SM over `gdocs--paragraph-inherit-flags'.  A list item at level
+NEST also has the indent of its level, see `gdocs--list-item-indent',
+unless SM sets an explicit one."
+  (let ((explicit-indent (and (numberp (alist-get 'ps_il sm))
+                              (not (eq (alist-get 'ps_il_i sm) t))))
+        (out (copy-alist gdocs--paragraph-inherit-flags)))
+    (dolist (entry sm)
+      (setf (alist-get (car entry) out) (cdr entry)))
+    (when (and nest (not explicit-indent))
+      (dolist (entry (gdocs--list-item-indent nest))
+        (setf (alist-get (car entry) out) (cdr entry))))
+    out))
+
+(defconst gdocs--link-color "#1155cc"
+  "The text color the Docs editor gives a link it creates.")
+
+(defconst gdocs--link-look
+  `((ts_un . t) (ts_un_i . :json-false)
+    (ts_fgc2 (hclr_color . ,gdocs--link-color) (clr_type . 0)) (ts_fgc2_i . :json-false))
+  "The text style the Docs editor gives the text of a link it creates.
+Its editor script sets underline and the color `gdocs--link-color', each
+with its inherit flag off.  The underline is part of the look of every
+link, so Org does not show it, see `gdocs-dm-make-run'.")
+
 (defun gdocs--emit-text-style-ops (runs base-pos)
   "Emit `as' text-style ops for each styled RUN starting at BASE-POS
 \(1-based)."
@@ -6751,7 +6843,8 @@ ts_* key."
   "Emit `as st=link' ops with inline lnks_link sm for any link-bearing
 runs. The URL is carried in `sm.lnks_link.ulnk_url'; no entity-define
 op is needed (Google's editor models links as pure style, not as an ae
-entity)."
+entity).  Each link's text also gets the look the Docs editor gives a
+link, see `gdocs--link-look'."
   (let ((ops nil) (pos base-pos))
     (dolist (run runs)
       (let* ((text (plist-get run :text))
@@ -6762,9 +6855,17 @@ entity)."
                   (si . ,pos) (ei . ,(+ pos len -1))
                   (sm . ((lnks_link . ((lnk_type . 0)
                                        (ulnk_url . ,link))))))
+                ops)
+          (push `((ty . "as") (st . "text")
+                  (si . ,pos) (ei . ,(+ pos len -1))
+                  (sm . ,(copy-alist gdocs--link-look)))
                 ops))
         (setq pos (+ pos len))))
     (nreverse ops)))
+
+(defun gdocs--paragraph-op (newline sm)
+  "Return the command that gives the paragraph ending at NEWLINE style SM."
+  `((ty . "as") (st . "paragraph") (si . ,newline) (ei . ,newline) (sm . ,sm)))
 
 (defun gdocs--emit-paragraph-style-op (kind level anchor pos)
   "Emit an `as' paragraph op at POS for headings/title/subtitle, or nil.
@@ -7006,19 +7107,26 @@ would drop."
             (setq pos (+ pos (length text)))
             (push "\n" parts)
             (let ((nl-pos pos))
+              ;; Each paragraph gets the style the Docs editor gives a new
+              ;; one, see `gdocs--new-paragraph-sm'.
               (pcase kind
                 ((or :heading :title :subtitle)
                  (let ((op (gdocs--emit-paragraph-style-op
                             kind (plist-get p :level)
                             (plist-get p :anchor) nl-pos)))
-                   (when op (push op para-ops))))
+                   (push (gdocs--paragraph-op
+                          nl-pos (gdocs--new-paragraph-sm nil (alist-get 'sm op)))
+                         para-ops)))
                 (:list
                  (let ((op (gdocs--emit-list-style-op
                             (plist-get p :list-id)
                             (or (plist-get p :nest) 0)
                             nl-pos)))
-                   (when op (push op para-ops))))
-                (_ nil))
+                   (when op (push op para-ops))
+                   (push (gdocs--paragraph-op
+                          nl-pos (gdocs--new-paragraph-sm (or (plist-get p :nest) 0)))
+                         para-ops)))
+                (_ (push (gdocs--paragraph-op nl-pos (gdocs--new-paragraph-sm)) para-ops)))
               (setq pos (1+ pos))))))))
     (let ((body (apply #'concat (nreverse parts)))
           (ae-list-ops (gdocs--emit-list-defs list-defs)))
@@ -7793,6 +7901,29 @@ INHERITED sets and SOURCE does not is reset to inherit."
   (let ((url (alist-get 'ulnk_url (alist-get 'lnks_link sm))))
     (and (stringp url) url)))
 
+(defun gdocs--link-look-sm (sm)
+  "Return text style SM with the look of a link, see `gdocs--link-look'."
+  (append (seq-remove (lambda (entry) (assq (car entry) gdocs--link-look)) sm)
+          (copy-alist gdocs--link-look)))
+
+(defun gdocs--link-unlook-sm (sm underline)
+  "Return text style SM without the look of a link.
+Color and underline inherit again, except that the text stays
+underlined when UNDERLINE, the underline Org shows, is non-nil."
+  (let ((sm (assq-delete-all 'ts_fgc2 (copy-alist sm))))
+    (setf (alist-get 'ts_fgc2_i sm) t)
+    (if underline
+        (setf (alist-get 'ts_un sm) t (alist-get 'ts_un_i sm) :json-false)
+      (setq sm (assq-delete-all 'ts_un sm))
+      (setf (alist-get 'ts_un_i sm) t))
+    sm))
+
+(defun gdocs--link-color-p (value)
+  "Return non-nil when color VALUE is the link color, see `gdocs--link-look'."
+  (and (listp value)
+       (equal (alist-get 'hclr_color value) gdocs--link-color)
+       (memql (alist-get 'clr_type value) '(0 nil))))
+
 (defun gdocs--cell-runs (cells)
   "Split CELLS into runs: (OFFSET LENGTH ATTRIBUTES STRUCTURAL).
 A run has equal attributes and is all table markers or all text."
@@ -7825,6 +7956,8 @@ CONTEXT is the plist `gdocs--tab-surgical-commands' builds."
          (inherited-link (and (> position 1)
                               (gdocs--sm-link-url (aref link-styles (- position 2)))))
          (left-cell (and (> offset 0) (aref cells (1- offset))))
+         (right-link (and (length> cells (+ offset deleted))
+                          (nth 2 (aref cells (+ offset deleted)))))
          ;; A chip or image has no Org-visible style of its own, but text
          ;; typed after it takes its character style, so that style counts.
          (left (cond ((null left-cell) nil)
@@ -7856,6 +7989,11 @@ CONTEXT is the plist `gdocs--tab-surgical-commands' builds."
                           (and source (<= source (length text-styles))
                                (aref text-styles (1- source)))
                           (car attributes))))
+                ;; A new link looks like a link made in the editor; text
+                ;; that extends a link next to it keeps that link's look.
+                (when (and (cdr attributes)
+                           (not (member (cdr attributes) (list inherited-link right-link))))
+                  (setq sm (gdocs--link-look-sm sm)))
                 (cl-loop for k from (nth 0 run) repeat (nth 1 run)
                          do (aset styled k sm))
                 (push `((ty . "as") (st . "text") (si . ,from) (ei . ,to) (sm . ,sm))
@@ -7918,12 +8056,17 @@ in LIST-STYLES, as the Google Docs editor does."
                  (progn (push (cons 'ts_ff family) sm)
                         (push '(ts_ff_i . :json-false) sm))
                (push '(ts_ff_i . t) sm))))))
-    (unless (eq (null (cdr from)) (null (cdr to)))
-      (let ((copied (funcall source-sm)))
-        (if (assq 'ts_fgc2 copied)
-            (progn (push (assq 'ts_fgc2 copied) sm)
-                   (push (cons 'ts_fgc2_i (alist-get 'ts_fgc2_i copied :json-false)) sm))
-          (push '(ts_fgc2_i . t) sm))))
+    ;; A link added or changed takes the editor's look, see
+    ;; `gdocs--link-look'; a removed link loses it.  Only the text
+    ;; changes: the newline and the bullet keep their style.
+    (let ((look (cond ((and (cdr to) (not (equal (cdr from) (cdr to))))
+                       (gdocs--link-look-sm nil))
+                      ((and (cdr from) (null (cdr to)))
+                       (gdocs--link-unlook-sm nil (memq :underline (car to)))))))
+      (when look
+        (setq sm (cl-remove-if (lambda (entry) (assq (car entry) look)) sm))
+        (push `((ty . "as") (st . "text") (si . ,position) (ei . ,end) (sm . ,look))
+              commands)))
     (when sm
       (let* ((whole (and (zerop offset)
                          (length= (plist-get entry :cells) size)))
@@ -8841,11 +8984,13 @@ paragraph is added after it to take the final newline."
                              context :text
                              (gdocs--style-source-for-class table reference class attributes))
                             (car attributes))))
-                  (push `((ty . "as") (st . "text") (si . ,from) (ei . ,to)
-                          (sm . ,(if (eq (car class) :heading)
-                                     (gdocs--heading-look-text-sm
-                                      sm (gdocs--code-style (car attributes)) (cdr attributes))
-                                   sm)))
+                  (when (eq (car class) :heading)
+                    (setq sm (gdocs--heading-look-text-sm
+                              sm (gdocs--code-style (car attributes)) (cdr attributes))))
+                  ;; The text of a new link looks like a link made in the editor.
+                  (when (cdr attributes)
+                    (setq sm (gdocs--link-look-sm sm)))
+                  (push `((ty . "as") (st . "text") (si . ,from) (ei . ,to) (sm . ,sm))
                         commands)
                   (unless (equal (cdr attributes) inherited-link)
                     (push `((ty . "as") (st . "link") (si . ,from) (ei . ,to)
@@ -8876,10 +9021,15 @@ paragraph is added after it to take the final newline."
             (when current-list
               (push `((ty . "as") (st . "list") (si . ,newline) (ei . ,newline) (sm (ls_id)))
                     commands)))
-          (when (and (eq (car class) :heading) (not exact))
-            (setf (alist-get 'ps_hd paragraph-sm) (cadr class)
-                  (alist-get 'ps_hd_i paragraph-sm) :json-false)
-            (setq paragraph-sm (append paragraph-sm (gdocs--heading-look-paragraph-flags))))
+          ;; A new paragraph follows its named style, as one the Docs editor
+          ;; makes, see `gdocs--new-paragraph-sm'; a heading has its level.
+          (cond ((memq (car class) '(:list :table)))
+                ((and (eq (car class) :heading) (not exact))
+                 (setf (alist-get 'ps_hd paragraph-sm) (cadr class)
+                       (alist-get 'ps_hd_i paragraph-sm) :json-false)
+                 (setq paragraph-sm (gdocs--new-paragraph-sm nil paragraph-sm)))
+                ((not source)
+                 (setq paragraph-sm (gdocs--new-paragraph-sm nil paragraph-sm))))
           ;; A single-tab document shows Title and Subtitle as keywords.
           (when (memq (plist-get paragraph :kind) '(:title :subtitle))
             (setf (alist-get 'ps_hd paragraph-sm)
@@ -9742,16 +9892,26 @@ defined once."
                 (if same
                     (or (alist-get 'ls_nest list-sm) 0)
                   (max 0 (+ nest (- (or (alist-get 'ls_nest list-sm) 0) (or any-level 0))))))
+               ;; The item copies the paragraph style of the item it copies,
+               ;; with the indent of its level when that item has none.
                (paragraph-sm
-                (if same
-                    (gdocs--style-at context :paragraph same)
-                  (let* ((definition (gethash remote (plist-get (plist-get context :entities) :by-id)))
-                         (level (alist-get (intern (format "nl_%d" google-nest))
-                                           (alist-get 'le_nb (alist-get 'epm definition)))))
-                    `((ps_il . ,(or (alist-get 'b_il level) (+ 36.0 (* 36 google-nest))))
-                      (ps_il_i . :json-false)
-                      (ps_ifl . ,(or (alist-get 'b_ifl level) (+ 18.0 (* 36 google-nest))))
-                      (ps_ifl_i . :json-false))))))
+                (let* ((definition (gethash remote (plist-get (plist-get context :entities) :by-id)))
+                       (level (alist-get (intern (format "nl_%d" google-nest))
+                                         (alist-get 'le_nb (alist-get 'epm definition))))
+                       (neighbor (and same (gdocs--style-at context :paragraph same)))
+                       (indent `((ps_il . ,(or (alist-get 'b_il level) (+ 36.0 (* 36 google-nest))))
+                                 (ps_il_i . :json-false)
+                                 (ps_ifl . ,(or (alist-get 'b_ifl level) (+ 18.0 (* 36 google-nest))))
+                                 (ps_ifl_i . :json-false))))
+                  (gdocs--new-paragraph-sm
+                   google-nest
+                   (if (and (numberp (alist-get 'ps_il neighbor))
+                            (not (eq (alist-get 'ps_il_i neighbor) t)))
+                       neighbor
+                     (append (seq-remove (lambda (entry)
+                                           (memq (car entry) '(ps_il ps_il_i ps_ifl ps_ifl_i)))
+                                         neighbor)
+                             indent))))))
           (setf (alist-get 'ls_nest list-sm) google-nest)
           (when (eq (plist-get paragraph :glyph) :checkbox)
             (setf (alist-get 'ls_c list-sm)
@@ -9773,9 +9933,7 @@ defined once."
                         `((c_cs . ,(if (plist-get paragraph :checked) 1 0)))))
                 op)
               commands)
-        (push (cons :paragraph `((ps_il . ,(+ 36.0 (* 36 nest))) (ps_il_i . :json-false)
-                                 (ps_ifl . ,(+ 18.0 (* 36 nest))) (ps_ifl_i . :json-false)))
-              commands)))
+        (push (cons :paragraph (gdocs--new-paragraph-sm nest)) commands)))
     (nreverse commands)))
 
 (defun gdocs--table-op (paragraph position)

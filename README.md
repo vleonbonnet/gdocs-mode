@@ -337,6 +337,11 @@ A push writes changes in place, in a single-tab document as in each tab of a mul
 
 A restyle of a paragraph's whole text, such as striking a whole list item, also restyles its newline and its bullet, as the Google Docs editor does.
 
+New text looks like text made in the Google Docs editor:
+
+- A link that a push or a publication creates or changes is blue (#1155cc) and underlined. A link removed in Org loses that look. A link that already exists keeps its look, also when part of its text changes. Google Docs underlines every link, so Org shows no underline on a link: `[[url][_text_]]` is the same as `[[url][text]]`.
+- A new paragraph takes its named style: a heading has the space above and below of its heading style. A new list item has the indent of its list level, so its wrapped lines line up with its text, after the bullet. Without that style, Google Docs gives a paragraph no spacing and a list item no hanging indent.
+
 Push pairs each old paragraph with its new version before it computes edits. A paragraph that appears unchanged in the new text is kept, rather than rewritten into a similar new paragraph next to it.
 
 Google Docs checklists show as Org checkboxes, `- [ ] item` and `- [X] item`. Changing a box checks or unchecks the item. A new item with a checkbox becomes a checklist item with that state. The partial state `[-]` has no Google equivalent and stays literal text.

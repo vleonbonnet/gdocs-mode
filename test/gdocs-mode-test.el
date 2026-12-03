@@ -1004,9 +1004,139 @@ commented item and a link; `t.kid', a child of the original tab, is empty."
                             :commands)
                  '(((ty . "is") (ibi . 18) (s . "dish"))))))
 
+(defun gdocs-test--paragraph-commands (commands)
+  "Return the paragraph style commands of COMMANDS as (POSITION . SM)."
+  (seq-keep (lambda (command)
+              (and (equal (alist-get 'st command) "paragraph")
+                   (cons (alist-get 'si command) (alist-get 'sm command))))
+            commands))
+
+(defun gdocs-test--inherits-named-style-p (sm)
+  "Return non-nil when paragraph style SM sets every inherit flag the editor sets."
+  (cl-every (lambda (flag) (eq (alist-get (car flag) sm) (cdr flag)))
+            (seq-remove (lambda (flag) (memq (car flag) '(ps_il_i ps_ifl_i)))
+                        gdocs--paragraph-inherit-flags)))
+
+(ert-deftest gdocs-test-link-underline-is-part-of-its-look ()
+  "Org shows no underline on a link: Google Docs underlines every link."
+  (should (equal (gdocs-dm-make-run "x" '(:bold :underline) "https://example.com")
+                 '(:text "x" :styles (:bold) :link "https://example.com")))
+  (should (equal (gdocs-dm-make-run "x" '(:underline)) '(:text "x" :styles (:underline))))
+  (should (string-match-p "See \\[\\[https://docs.example\\]\\[Docs\\]\\] now"
+                          (car (gdocs--render-tab-tree
+                                (plist-get (gdocs-test--work-state) :tabs) 7 "d"))))
+  (should (equal (gdocs-dm-paragraphs (gdocs-dm-from-org "See [[https://example.com][_x_]].\n"))
+                 (gdocs-dm-paragraphs (gdocs-dm-from-org "See [[https://example.com][x]].\n")))))
+
+(ert-deftest gdocs-test-full-replacement-gives-links-the-editor-look ()
+  "A link written by a full replacement is blue and underlined, as in the editor."
+  (let ((ops (cdr (gdocs-dm-to-ot (gdocs-dm-from-org "See [[https://example.com][docs]] now.\n")))))
+    (should (member `((ty . "as") (st . "text") (si . 5) (ei . 8) (sm . ,gdocs--link-look)) ops))
+    (should (equal gdocs--link-look
+                   '((ts_un . t) (ts_un_i . :json-false)
+                     (ts_fgc2 (hclr_color . "#1155cc") (clr_type . 0)) (ts_fgc2_i . :json-false))))))
+
+(ert-deftest gdocs-test-full-replacement-paragraphs-follow-named-styles ()
+  "Each paragraph a full replacement writes inherits its named style.
+A paragraph without its own style shows no heading spacing, and a list
+item without an explicit indent no hanging indent."
+  (let* ((built (gdocs-dm-to-ot (gdocs-dm-from-org "Text\n\n* Head\n\n- One\n  - Two\n")))
+         (styles (gdocs-test--paragraph-commands (cdr built))))
+    (should (equal (car built) "Text\nHead\nOne\nTwo\n"))
+    (should (equal (mapcar #'car styles) '(5 10 14 18)))
+    (should (cl-every #'gdocs-test--inherits-named-style-p (mapcar #'cdr styles)))
+    (should (equal (alist-get 'ps_hd (alist-get 10 styles)) 1))
+    (dolist (case '((14 36.0 18.0) (18 72.0 54.0)))
+      (let ((sm (alist-get (car case) styles)))
+        (should (equal (alist-get 'ps_il sm) (nth 1 case)))
+        (should (eq (alist-get 'ps_il_i sm) :json-false))
+        (should (equal (alist-get 'ps_ifl sm) (nth 2 case)))
+        (should (eq (alist-get 'ps_ifl_i sm) :json-false))))))
+
+(ert-deftest gdocs-test-in-place-link-takes-and-loses-the-editor-look ()
+  "A link added or changed in place takes the editor's look; a removed one loses it.
+Only the text is restyled, not its newline or bullet."
+  (let ((added (plist-get (gdocs-test--work-plan "Plain red text here"
+                                                 "Plain [[https://example.com/x][red]] text here")
+                          :commands)))
+    (should (member `((ty . "as") (st . "text") (si . 15) (ei . 17) (sm . ,gdocs--link-look))
+                    added))
+    (should (member '((ty . "as") (st . "link") (si . 15) (ei . 17)
+                      (sm (lnks_link (lnk_type . 0) (ulnk_url . "https://example.com/x"))))
+                    added)))
+  (should (member `((ty . "as") (st . "text") (si . 51) (ei . 54) (sm . ,gdocs--link-look))
+                  (plist-get (gdocs-test--work-plan "[[https://docs.example][Docs]]"
+                                                    "[[https://example.com/new][Docs]]")
+                             :commands)))
+  (should (member '((ty . "as") (st . "text") (si . 51) (ei . 54)
+                    (sm (ts_un_i . t) (ts_fgc2_i . t)))
+                  (plist-get (gdocs-test--work-plan "[[https://docs.example][Docs]]" "Docs")
+                             :commands)))
+  (should (member '((ty . "as") (st . "text") (si . 51) (ei . 54)
+                    (sm (ts_un_i . :json-false) (ts_un . t) (ts_fgc2_i . t)))
+                  (plist-get (gdocs-test--work-plan "[[https://docs.example][Docs]]" "_Docs_")
+                             :commands))))
+
+(ert-deftest gdocs-test-in-place-new-link-text-gets-the-editor-look ()
+  "Inserted text with a new link looks like a link; text that extends a link does not change it."
+  (let ((commands (plist-get (gdocs-test--work-plan
+                              "[[https://docs.example][Docs]] now"
+                              "[[https://docs.example][Docs]] and [[https://example.com/n][new]] now")
+                             :commands)))
+    (should (seq-find (lambda (command)
+                        (and (equal (alist-get 'st command) "text")
+                             (eq (alist-get 'ts_un (alist-get 'sm command)) t)
+                             (equal (alist-get 'ts_fgc2 (alist-get 'sm command))
+                                    '((hclr_color . "#1155cc") (clr_type . 0)))))
+                      commands)))
+  (should-not (seq-find (lambda (command)
+                          (equal (alist-get 'ts_fgc2 (alist-get 'sm command))
+                                 '((hclr_color . "#1155cc") (clr_type . 0))))
+                        (plist-get (gdocs-test--work-plan "[[https://docs.example][Docs]]"
+                                                          "[[https://docs.example][Docsy]]")
+                                   :commands))))
+
+(ert-deftest gdocs-test-in-place-new-paragraphs-follow-named-styles ()
+  "Paragraphs added in place inherit their named style; a list item has its indent."
+  (let ((styles (gdocs-test--paragraph-commands
+                 (plist-get (gdocs-test--work-plan "- Item two\n"
+                                                   "- Item two\n- Item three\n\nAfter\n\n** Next\n")
+                            :commands))))
+    (should (length= styles 4))
+    (should (cl-every #'gdocs-test--inherits-named-style-p (mapcar #'cdr styles)))
+    (should (seq-find (lambda (style) (equal (alist-get 'ps_il (cdr style)) 36.0)) styles))
+    (should (seq-find (lambda (style) (equal (alist-get 'ps_hd (cdr style)) 1)) styles))))
+
+(ert-deftest gdocs-test-link-look-and-list-indent-are-supported-content ()
+  "The editor's link color on a link and a list item's level indent are not reported.
+A full replacement writes both again, so they do not block it."
+  (let* ((body "See docs now\nItem\n")
+         (ops (list (gdocs-test--insert-op body)
+                    (gdocs-test--link-range-op body "docs" "https://example.com")
+                    `((ty . "as") (st . "text") (si . 5) (ei . 8) (sm . ,gdocs--link-look))
+                    `((ty . "as") (st . "text") (si . 10) (ei . 12) (sm . ,gdocs--link-look))
+                    (gdocs-test--list-definition-op '(:id "kix.l" :glyph :bullet))
+                    (gdocs-test--list-binding-op body '(:id "kix.l" :line 2))
+                    `((ty . "as") (st . "paragraph") (si . 18) (ei . 18)
+                      (sm . ,(gdocs--new-paragraph-sm 0)))))
+         (features (lambda (ops)
+                     (seq-keep (lambda (report)
+                                 (and (member (plist-get report :feature-type)
+                                              '("ts_fgc2" "ts_un" "ps_il" "ps_ifl"))
+                                      (cons (plist-get report :feature-type)
+                                            (plist-get report :ot-start))))
+                               (plist-get (gdocs--remote-capability-analysis
+                                           (list :ot-body body :ot-ops ops))
+                                          :unsupported)))))
+    (should (equal (funcall features ops) '(("ts_fgc2" . 10))))
+    (should (member '("ps_il" . 18)
+                    (funcall features
+                             (append ops '(((ty . "as") (st . "paragraph") (si . 18) (ei . 18)
+                                            (sm (ps_il . 50.0) (ps_il_i . :json-false))))))))))
+
 (ert-deftest gdocs-test-tab-in-place-text-after-link-drops-link ()
   "Plain text typed after a link copies plain text's style and no link."
-  (let* ((commands (plist-get (gdocs-test--work-plan "_Docs_]] now" "_Docs_]]s now")
+  (let* ((commands (plist-get (gdocs-test--work-plan "Docs]] now" "Docs]]s now")
                               :commands))
          (text (nth 1 commands))
          (link (nth 2 commands)))
@@ -1042,7 +1172,10 @@ commented item and a link; `t.kid', a child of the original tab, is empty."
                                                  "New line\nPlain red text here")
                           :commands)))
     (should (equal (car added) '((ty . "is") (ibi . 9) (s . "New line\n"))))
-    (should (cl-every (lambda (command) (equal (alist-get 'st command) "text"))
+    (should (cl-every (lambda (command)
+                        (or (equal (alist-get 'st command) "text")
+                            (equal command `((ty . "as") (st . "paragraph") (si . 17) (ei . 17)
+                                             (sm . ,gdocs--paragraph-inherit-flags)))))
                       (cdr added))))
   (should (equal (plist-get (gdocs-test--work-plan "\nTail" "") :commands)
                  '(((ty . "ds") (si . 60) (ei . 64))))))
@@ -1233,8 +1366,11 @@ inherit, so the named heading style applies; bold, which Org shows, stays."
         (should (eq (alist-get 'ts_fs_i sm) t))
         (should (eq (alist-get 'ts_fgc2_i sm) t))
         (should (eq (alist-get 'ts_ff_i sm) t))))
-    (should (equal (alist-get 'sm (car (gdocs-test--commands-of plan "as" "paragraph")))
-                   '((ps_hd . 1) (ps_sb_i . t) (ps_sa_i . t) (ps_ls_i . t))))))
+    (let ((sm (alist-get 'sm (car (gdocs-test--commands-of plan "as" "paragraph")))))
+      (should (equal (alist-get 'ps_hd sm) 1))
+      (should-not (assq 'ps_hd_i sm))
+      (dolist (flag gdocs--paragraph-inherit-flags)
+        (should (eq (alist-get (car flag) sm) t))))))
 
 (ert-deftest gdocs-test-heading-text-edit-keeps-its-look ()
   "A heading whose level does not change keeps its explicit styles."
@@ -3153,10 +3289,13 @@ string payloads are represented by their lengths."
                           :plan))
          (commands (plist-get plan :commands)))
     (should (equal (car commands) '((ty . "is") (ibi . 1) (s . "Plan\nFirst"))))
-    (should (equal (seq-filter (lambda (command) (equal (alist-get 'st command) "paragraph"))
-                               commands)
-                   '(((ty . "as") (st . "paragraph") (si . 5) (ei . 5)
-                      (sm (ps_hd . 100))))))))
+    (should (equal (mapcar (lambda (command)
+                             (list (alist-get 'si command)
+                                   (alist-get 'ps_hd (alist-get 'sm command))
+                                   (alist-get 'ps_sb_i (alist-get 'sm command))))
+                           (seq-filter (lambda (command) (equal (alist-get 'st command) "paragraph"))
+                                       commands))
+                   '((5 100 t) (11 nil t))))))
 
 (ert-deftest gdocs-test-single-tab-edit-inside-a-comment-anchor-is-in-place ()
   "Text typed inside commented text of a single-tab doc keeps the comment.
@@ -5912,10 +6051,10 @@ re-emits the last paragraph so its paragraph style is written again."
                           (gdocs-dm-paragraphs doc)))
            (ops (cdr (gdocs-dm-to-ot doc)))
            (paragraph-headings
-            (mapcar (lambda (op) (alist-get 'ps_hd (alist-get 'sm op)))
-                    (seq-filter (lambda (op)
-                                  (equal (alist-get 'st op) "paragraph"))
-                                ops))))
+            (seq-keep (lambda (op) (alist-get 'ps_hd (alist-get 'sm op)))
+                      (seq-filter (lambda (op)
+                                    (equal (alist-get 'st op) "paragraph"))
+                                  ops))))
       (should (equal (seq-take kinds 3) '(:title :subtitle :para)))
       (should (equal paragraph-headings '(100 101))))))
 
