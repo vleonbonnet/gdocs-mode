@@ -19,7 +19,8 @@ tables, code blocks, and inline image metadata convert to Org equivalents.
 Remote images are represented by explicit remote-object placeholders: standalone  
 images use `#+gdocs_inline_object:` and images embedded in prose use  
 `@@gdocs-inline-object:image ENTITY WIDTHxHEIGHT content-id=CONTENT@@`; the  
-image bytes are not downloaded.  
+image bytes are not downloaded. The placeholder of an image that is a link ends  
+with `link=URL`, see [Usage](#usage).  
 Date, person, file, dropdown and placeholder smart chips are decoded the same way and rendered as Org chip  
 links whose hidden target carries the remote identity, for example  
 `[[gdocs-chip:date:ENTITY][2026-09-24 Thu]]`; the description shows the  
@@ -170,7 +171,7 @@ The supported round-trip surface is headings, paragraphs, inline emphasis, links
 #+gdocs_inline_object: image kix.example 468x102 content-id=s-blob-v1-IMAGE-example
 ```
 
-The placeholder is metadata, not prose and not an Org image link. Its entity ID, object kind, content ID, and dimensions form its stable identity. Do not edit, remove, move, or recreate it and then push: a full-replacement push is refused rather than silently deleting the remote image. A safe incremental edit may proceed only when the remote image is matched to its unchanged local placeholder and the edit range is proven not to touch it. A push can delete, copy and upload images, see [Usage](#usage); a fallback full replacement in a single-tab document refuses any image change.
+The placeholder is metadata, not prose and not an Org image link. Its entity ID, object kind, content ID, and dimensions form its stable identity. An image that is a link has `link=URL` at the end of its placeholder; the link is not part of the identity, so it can change in place, see [Usage](#usage). Do not edit, remove, move, or recreate it and then push: a full-replacement push is refused rather than silently deleting the remote image. A safe incremental edit may proceed only when the remote image is matched to its unchanged local placeholder and the edit range is proven not to touch it. A push can delete, copy and upload images, see [Usage](#usage); a fallback full replacement in a single-tab document refuses any image change.
 
 Smart chips follow the same policy with `date`/`person`/`file`/`dropdown`/`placeholder` object  
 kinds. They render as Org chip links such as  
@@ -389,6 +390,32 @@ Before anything is sent, the push refuses an image link that it cannot upload or
 
 To push a link to an image file instead, give the link a description: `[[file:chart.png][Chart]]`. Before any upload, the push plans its changes with stand-in images, so a push that is refused for another reason uploads nothing.
 
+An image can be a link, as when you select an image in the Docs editor and add a link: a click on the image opens the address. Google Docs stores the link as it stores the link of text, on the character that holds the image's place in the text.
+
+To insert an image that is a link, write the image file as the description of an Org link to the address, alone on its line. This is Org's syntax for an image that is a link.
+
+```org
+#+attr_gdocs: :width 300
+[[https://example.com/dashboard][file:charts/latency.png]]
+```
+
+The push uploads the image as above and makes it a link to the address. `#+attr_gdocs: :width N` works as for an image without a link. The address must be an `http`, `https`, `mailto` or `ftp` link. After the push, and after a pull, the image shows as its placeholder with the address at its end:
+
+```org
+#+gdocs_inline_object: image kix.example 300x150 content-id=s-blob-v1-IMAGE-example link=https://example.com/dashboard
+```
+
+An image in prose shows the address the same way: `@@gdocs-inline-object:image ENTITY WIDTHxHEIGHT content-id=CONTENT link=URL@@`.
+
+To add, change or remove the link of an image in the document, edit `link=URL` at the end of its placeholder: add it, change the URL, or delete it. The push changes the link in place, as the Docs editor does. It does not upload, delete or move the image.
+
+The push refuses an image link that it cannot write safely:
+
+- a link to a local file or to an address without a scheme, such as `[[file:report.pdf][file:chart.png]]`, `link=file:///tmp/a.png` or `link=charts/a.png`. A placeholder can link to an address with a scheme other than `file`, such as `https:`, `mailto:` or `tel:`, or to a place in the document, such as `#heading=h.example`.
+- an address with a blank, a control character or `@@`, which a placeholder cannot show. Percent-encode it, such as `%20` for a space. A pull shows the image without `link=` when Google Docs holds such an address. The push then refuses to change that image's link or size, which would drop the address, but it can delete the image.
+- an image placeholder inside the description of an Org link. Write `link=URL` at the end of the placeholder instead.
+- a push that would remove the links of images from a buffer pulled before gdocs-mode showed image links. Such a buffer shows a linked image without `link=`. Pull the buffer and make your edits again, since the pull replaces them. A buffer that showed a link records `GDOC_IMAGE_LINKS`, see [Buffer metadata](#buffer-metadata).
+
 After a push that adds chips or images, the buffer is pulled again so that it shows their new identifiers. Deleting all of the text a comment is anchored to is allowed, but Google keeps the comment without an anchor, and the push logs a warning.
 
 The push refuses these changes before any `/save`:
@@ -419,6 +446,7 @@ These properties are maintained on the top-level node of every synced buffer:
 | `GDOC_CONTENT_HASH` | Hash baseline used to detect local changes. |
 | `GDOC_SYNCED_AT` | Timestamp of the last successful pull, push, or verified no-op.|
 | `GDOC_TABS` | Number of tabs in the pulled multi-tab document. |
+| `GDOC_IMAGE_LINKS` | Set to `shown` by a pull or push when the buffer shows the link of an image. Without it, a push that would remove image links is refused, because the buffer may have been pulled before gdocs-mode showed them. |
 
 ### Creating and renaming documents
 
@@ -510,6 +538,6 @@ used for reads but do not support `/save`; there is no hardened credential story
 yet.
 - **Format fidelity is best-effort.** Headings, paragraphs, inline emphasis, lists, tables, and code blocks round-trip.
 - **Disclosed fallbacks, not silent loss.** Blocks the remote model cannot represent (quote/verse/center/example/special blocks, footnote definitions, horizontal rules, fixed-width lines) keep their text as ordinary content with a disclosed fallback instead of disappearing. Inline leaves (timestamps, entities, LaTeX fragments, footnote references, macros) are literalized in prose. Source-block language, the partial checkbox state `[-]`, and rich Google-only formatting such as font sizes have no faithful round trip.
-- **Inline images are placeholders.** Image bytes are never downloaded. A push can delete an image, copy one already in the document, or upload a PNG or JPEG file that the buffer links to, see [Usage](#usage). Other formats, such as GIF, SVG or WebP, are refused. An upload uses the browser-session cookies, like `/save`. `gdocs-publish-file` does not upload images: it publishes an image link as a link, and discloses that fallback.
+- **Inline images are placeholders.** Image bytes are never downloaded. A push can delete an image, copy one already in the document, or upload a PNG or JPEG file that the buffer links to, see [Usage](#usage). It can also add, change or remove the link of an image. Other formats, such as GIF, SVG or WebP, are refused. An upload uses the browser-session cookies, like `/save`. `gdocs-publish-file` does not upload images: it publishes an image link, or an image that is a link, as a link, and discloses that fallback.
 - **Comments**: a push sends new replies and resolves or reopens threads. It cannot start a new thread, edit or delete a comment, or post as anyone but you. Suggestions and column layouts remain out of scope.
 - **Refused and rate-limited saves.** Google's `/save` endpoint answers a request it cannot apply with HTTP 550 and error 13: an empty save, a position past the final newline, or a style key Google does not define, such as the inherit flag `ts_tw_i` of text weight. The Docs editor never retries a 550, and neither does the mode: it reports that Google refused the save and that nothing was saved. Only a rate-limited save (HTTP 429), a rejected session token (HTTP 400), or a token another client rotated is retried. Before it sends a save, the mode refuses one that sets an inherit flag Google does not define. The mode persists a session SID to look like a single stable client; the endpoint reads that SID as a signed 64-bit integer and refuses one with the top bit set (HTTP 550 / err 13), so the mode only generates SIDs below 2^63 and replaces an out-of-range SID it finds in `gdocs-session-file`.

@@ -10424,9 +10424,10 @@ IMAGES are (ID CONTENT-ID POSITION) of the image entities in BODY."
   "Run FORMS in a synced buffer holding BODY, with a stubbed network.
 The remote document holds \"Before\\nAfter\\n\" at revision 17.  An image
 upload answers with the content id `s-blob-v1-IMAGE-new'; a save is
-acknowledged and the refetched document holds what it planned.  FORMS
-see `saves', the commands of each save, `uploads', the upload requests,
-`pulls', the pulls requested, and `warnings'."
+acknowledged and the refetched document holds what it planned: the new
+image and the links the save set.  FORMS see `saves', the commands of
+each save, `uploads', the upload requests, `pulls', the pulls requested,
+and `warnings'."
   (declare (indent 1))
   `(let* ((gdocs--sync-mutex nil)
           (gdocs-auth-function (lambda () '(("Cookie" . "synthetic"))))
@@ -10452,12 +10453,16 @@ see `saves', the commands of each save, `uploads', the upload requests,
                     (let* ((entity (seq-find (lambda (command)
                                                (equal (alist-get 'ty command) "ae"))
                                              (car saves)))
+                           (links (gdocs-test--commands-of (list :commands (car saves))
+                                                           "as" "link"))
                            (body "Before\n*\nAfter\n"))
                       (funcall callback
                                (list :revision 18 :token "token" :ouid "ouid" :ot-body body
-                                     :ot-ops (list (gdocs-test--insert-op body) entity
-                                                   `((ty . "te") (id . ,(alist-get 'id entity))
-                                                     (spi . 8))))
+                                     :ot-ops (append
+                                              (list (gdocs-test--insert-op body) entity
+                                                    `((ty . "te") (id . ,(alist-get 'id entity))
+                                                      (spi . 8)))
+                                              links))
                                nil))))
                  ((symbol-function 'run-at-time)
                   (lambda (_time _repeat function &rest args) (apply function args)))
@@ -10513,6 +10518,377 @@ see `saves', the commands of each save, `uploads', the upload requests,
       (should-error (gdocs-push-remotely "d") :type 'user-error)
       (should-not gdocs-test--upload-requests)
       (should-not gdocs--sync-mutex))))
+
+;;; Image links
+
+(defconst gdocs-test--link-look-sm
+  '((ts_un . t) (ts_un_i . :json-false)
+    (ts_fgc2 (hclr_color . "#1155cc") (clr_type . 0)) (ts_fgc2_i . :json-false))
+  "The text style the Docs editor saves on an image it links.")
+
+(defun gdocs-test--linked-image-ops (position url)
+  "Return the operations of an image at POSITION that links to URL.
+They are those the Docs editor saved when it linked an image of a test
+document: the link style and the look of a link, both on the image's
+placeholder."
+  `(((ty . "as") (st . "link") (si . ,position) (ei . ,position)
+     (sm (lnks_link (lnk_type . 0) (ulnk_url . ,url))))
+    ((ty . "as") (st . "text") (si . ,position) (ei . ,position)
+     (sm ,@gdocs-test--link-look-sm))))
+
+(defun gdocs-test--linked-image-state (body images links &optional revision)
+  "Return a single-tab edit state holding BODY with linked IMAGES.
+IMAGES are as for `gdocs-test--image-state'; LINKS are (POSITION URL) of
+the images that are links, see `gdocs-test--linked-image-ops'."
+  (let ((state (gdocs-test--image-state body images)))
+    (setq state (plist-put state :ot-ops
+                           (append (plist-get state :ot-ops)
+                                   (mapcan (lambda (link)
+                                             (gdocs-test--linked-image-ops (car link) (cadr link)))
+                                           links))))
+    (if revision (plist-put state :revision revision) state)))
+
+(defconst gdocs-test--linked-image-line
+  "#+gdocs_inline_object: image kix.a 468x102 content-id=s-blob-v1-IMAGE-a link=https://example.com/dash"
+  "The placeholder of the linked image of `gdocs-test--linked-image-state'.")
+
+(ert-deftest gdocs-test-linked-image-placeholder-round-trips ()
+  "A linked image pulls with its link, and pushes again with no change."
+  (let* ((state (gdocs--single-tab-state
+                 (gdocs-test--linked-image-state "Before\n*\n\nAfter\n"
+                                                 '(("kix.a" "s-blob-v1-IMAGE-a" 8))
+                                                 '((8 "https://example.com/dash")))))
+         (remote (cdar (gdocs--remote-tab-bodies state "d"))))
+    (should (equal remote (concat "Before\n" gdocs-test--linked-image-line "\n\nAfter\n")))
+    (should-not (gdocs--tab-push-plan "d" state remote))
+    (should (equal (gdocs--remote-image-links state) '(("kix.a" . "https://example.com/dash")))))
+  ;; In prose, and in a table cell, whose pipes are escaped.
+  (let* ((state (gdocs--single-tab-state
+                 (gdocs-test--linked-image-state "See * here\n" '(("kix.b" "s-blob-v1-IMAGE-b" 5))
+                                                 '((5 "https://example.com/a|b")))))
+         (remote (cdar (gdocs--remote-tab-bodies state "d"))))
+    (should (equal remote (concat "See @@gdocs-inline-object:image kix.b 468x102"
+                                  " content-id=s-blob-v1-IMAGE-b link=https://example.com/a|b@@ here\n")))
+    (should-not (gdocs--tab-push-plan "d" state remote)))
+  (let* ((body (concat (string gdocs--ot-table-open gdocs--ot-row-end gdocs--ot-cell-end)
+                       "A *\n" (string gdocs--ot-table-close) "\n"))
+         (state (gdocs--single-tab-state
+                 (gdocs-test--linked-image-state body '(("kix.c" "s-blob-v1-IMAGE-c" 6))
+                                                 '((6 "https://example.com/a|b")))))
+         (remote (cdar (gdocs--remote-tab-bodies state "d"))))
+    (should (string-search "link=https://example.com/a\\vert{}" remote))
+    (should (equal (plist-get (car (gdocs--org-image-placeholders remote)) :link)
+                   "https://example.com/a|b"))
+    (should-not (gdocs--tab-push-plan "d" state remote)))
+  ;; The placeholder field.
+  (should (equal (gdocs--parse-inline-object-spec
+                  "image kix.a 1x2 content-id=c link=https://example.com/x?y=1#z")
+                 '(:kind :inline-object :entity-id "kix.a" :object-kind :image
+                         :content-id "c" :width 1 :height 2
+                         :link "https://example.com/x?y=1#z")))
+  (dolist (bad '("image kix.a 1x2 content-id=c link=" "image kix.a 1x2 content-id=c url=x"
+                 "image kix.a 1x2 content-id=c link=a@@b" "image kix.a 1x2 content-id=c link=a b"
+                 "image kix.a 1x2 content-id=c link=x link=y"))
+    (should-not (gdocs--parse-inline-object-spec bad))))
+
+(ert-deftest gdocs-test-image-link-the-placeholder-cannot-show-stays-hidden ()
+  "An image link with a blank is not shown, is kept, and is not changed by a push."
+  (let* ((state (gdocs--single-tab-state
+                 (gdocs-test--linked-image-state "Before\n*\n\nAfter\n"
+                                                 '(("kix.a" "s-blob-v1-IMAGE-a" 8))
+                                                 '((8 "https://example.com/a b")))))
+         (remote (cdar (gdocs--remote-tab-bodies state "d"))))
+    (should (string-search "content-id=s-blob-v1-IMAGE-a\n" remote))
+    (should-not (gdocs--tab-push-plan "d" state remote))
+    ;; An edit elsewhere keeps the link.
+    (should (equal (plist-get (plist-get (gdocs--tab-push-plan
+                                          "d" state (string-replace "After" "After!" remote))
+                                         :plan)
+                              :commands)
+                   '(((ty . "is") (ibi . 16) (s . "!")))))
+    (let ((err (should-error
+                (gdocs--tab-push-plan
+                 "d" state (string-replace "IMAGE-a\n" "IMAGE-a link=https://example.com/new\n" remote))
+                :type 'user-error)))
+      (should (string-match-p "links to \"https://example.com/a b\", which its placeholder cannot show"
+                              (error-message-string err))))
+    ;; A new size makes a new image, which would not have the link.
+    (let ((err (should-error
+                (gdocs--tab-push-plan "d" state (string-replace "468x102" "234x51" remote))
+                :type 'user-error)))
+      (should (string-match-p "which its placeholder cannot show" (error-message-string err))))
+    ;; Deleting the image deletes its link too.
+    (should (gdocs--tab-push-plan
+             "d" state (replace-regexp-in-string "^#\\+gdocs_inline_object:.*\n" "" remote)))))
+
+(ert-deftest gdocs-test-image-link-edits-restyle-in-place ()
+  "Adding, changing and removing an image's link restyles it as the Docs editor does."
+  (let* ((unlinked (gdocs--single-tab-state
+                    (gdocs-test--image-state "Before\n*\n\nAfter\n" '(("kix.a" "s-blob-v1-IMAGE-a" 8)))))
+         (linked (gdocs--single-tab-state
+                  (gdocs-test--linked-image-state "Before\n*\n\nAfter\n"
+                                                  '(("kix.a" "s-blob-v1-IMAGE-a" 8))
+                                                  '((8 "https://example.com/dash")))))
+         (line (concat "Before\n" gdocs-test--linked-image-line "\n\nAfter\n")))
+    ;; Add: the link and the look of a link, on the image's placeholder.
+    (let ((plan (plist-get (gdocs--tab-push-plan "d" unlinked line) :plan)))
+      (should (equal (plist-get plan :commands)
+                     `(((ty . "as") (st . "text") (si . 8) (ei . 8) (sm ,@gdocs-test--link-look-sm))
+                       ((ty . "as") (st . "link") (si . 8) (ei . 8)
+                        (sm (lnks_link (lnk_type . 0) (ulnk_url . "https://example.com/dash")))))))
+      (should-not (plist-get plan :created-ids))
+      (should-not (plist-get plan :removed-ids))
+      (should (equal (plist-get plan :expect-ids) '("kix.a")))
+      ;; The save reads back as planned once the image has the link.
+      (should (gdocs--tab-prediction-matches-p
+               (plist-get plan :expect)
+               (gdocs--single-tab-state
+                (gdocs-test--linked-image-state "Before\n*\n\nAfter\n"
+                                                '(("kix.a" "s-blob-v1-IMAGE-a" 8))
+                                                '((8 "https://example.com/dash"))))
+               "t.0" "d"))
+      (should-not (gdocs--tab-prediction-matches-p (plist-get plan :expect) unlinked "t.0" "d")))
+    ;; Change.
+    (should (equal (gdocs-test--commands-of
+                    (plist-get (gdocs--tab-push-plan
+                                "d" linked (string-replace "/dash" "/other" line))
+                               :plan)
+                    "as" "link")
+                   '(((ty . "as") (st . "link") (si . 8) (ei . 8)
+                      (sm (lnks_link (lnk_type . 0) (ulnk_url . "https://example.com/other")))))))
+    ;; Remove: the editor clears the link and lets the look inherit again.
+    (should (equal (plist-get (plist-get (gdocs--tab-push-plan
+                                          "d" linked
+                                          (string-replace " link=https://example.com/dash" "" line))
+                                         :plan)
+                              :commands)
+                   '(((ty . "as") (st . "text") (si . 8) (ei . 8) (sm (ts_un_i . t) (ts_fgc2_i . t)))
+                     ((ty . "as") (st . "link") (si . 8) (ei . 8) (sm (lnks_link))))))
+    ;; An image in prose is linked the same way.
+    (let* ((prose (gdocs--single-tab-state
+                   (gdocs-test--image-state "See * here\n" '(("kix.b" "s-blob-v1-IMAGE-b" 5)))))
+           (remote (cdar (gdocs--remote-tab-bodies prose "d")))
+           (plan (plist-get (gdocs--tab-push-plan
+                             "d" prose (string-replace "IMAGE-b@@" "IMAGE-b link=mailto:a@example.com@@"
+                                                       remote))
+                            :plan)))
+      (should (equal (gdocs-test--commands-of plan "as" "link")
+                     '(((ty . "as") (st . "link") (si . 5) (ei . 5)
+                        (sm (lnks_link (lnk_type . 0) (ulnk_url . "mailto:a@example.com"))))))))))
+
+(ert-deftest gdocs-test-image-link-edit-refuses-local-files ()
+  "A placeholder's new link must be an address with a scheme other than file."
+  (let* ((state (gdocs--single-tab-state
+                 (gdocs-test--image-state "Before\n*\n\nAfter\n" '(("kix.a" "s-blob-v1-IMAGE-a" 8)))))
+         (remote (cdar (gdocs--remote-tab-bodies state "d"))))
+    (dolist (url '("file:///tmp/a.png" "FILE:a.png" "charts/a.png" "/Users/me/a.png"
+                   "C:/charts/a.png" "~/a.png"))
+      (let ((err (should-error
+                  (gdocs--tab-push-plan
+                   "d" state (string-replace "IMAGE-a\n" (format "IMAGE-a link=%s\n" url) remote))
+                  :type 'user-error)))
+        (should (string-match-p "never to a local file" (error-message-string err)))))
+    (dolist (url '("#heading=h.abc" "tel:+15550100" "https://example.com/a.png"))
+      (should (gdocs--tab-push-plan
+               "d" state (string-replace "IMAGE-a\n" (format "IMAGE-a link=%s\n" url) remote))))
+    ;; A copied image with a link to a local file is refused too.
+    (let ((err (should-error
+                (gdocs--tab-push-plan
+                 "d" state (concat remote "#+gdocs_inline_object: image kix.a 468x102"
+                                   " content-id=s-blob-v1-IMAGE-a link=file:a.png\n"))
+                :type 'user-error)))
+      (should (string-match-p "never to a local file" (error-message-string err))))
+    ;; A placeholder inside the description of a link is refused.
+    (let ((err (should-error
+                (gdocs-dm-from-org
+                 "[[https://x.example][@@gdocs-inline-object:image kix.a 1x1 content-id=c@@]]\n")
+                :type 'user-error)))
+      (should (string-match-p "write link=https://x.example at the end of its placeholder"
+                              (error-message-string err))))))
+
+(ert-deftest gdocs-test-linked-image-links-find-their-address ()
+  "A link whose description is an image file is a new image that links."
+  (let* ((directory (make-temp-file "gdocs-images-" t))
+         (_ (gdocs-test--image-file "a.png" 160 80 directory))
+         (body (concat "Before\n#+attr_gdocs: :width 300\n"
+                       "[[https://example.com/dash][file:a.png]]\n"
+                       "[[mailto:a@example.com][file:./a.png]]\nAfter\n"))
+         (links (gdocs--local-image-links body directory))
+         (uploads `((,(expand-file-name "a.png" directory)
+                     :content-id "s-blob-v1-IMAGE-new" :pixel-width 160 :pixel-height 80))))
+    (should (equal (mapcar (lambda (link)
+                             (list (substring body (plist-get link :begin) (plist-get link :end))
+                                   (file-name-nondirectory (plist-get link :file))
+                                   (plist-get link :url) (plist-get link :width)))
+                           links)
+                   '(("#+attr_gdocs: :width 300\n[[https://example.com/dash][file:a.png]]"
+                      "a.png" "https://example.com/dash" 300.0)
+                     ("[[mailto:a@example.com][file:./a.png]]" "a.png" "mailto:a@example.com" nil))))
+    (should (equal (gdocs--body-with-images body links uploads '(:ot-ops nil))
+                   (concat "Before\n"
+                           "#+gdocs_inline_object: image new 300x150 content-id=s-blob-v1-IMAGE-new"
+                           " link=https://example.com/dash\n"
+                           "#+gdocs_inline_object: image new 120x60 content-id=s-blob-v1-IMAGE-new"
+                           " link=mailto:a@example.com\nAfter\n")))
+    ;; A description that is not only an image file is text.
+    (should-not (gdocs--local-image-links
+                 "[[https://example.com][see file:a.png]]\n[[https://example.com][file:a.pdf]]\n"
+                 directory))))
+
+(ert-deftest gdocs-test-linked-image-links-elsewhere-are-refused ()
+  "A linked image that is not alone, or links to a local file, is refused."
+  (let ((directory (make-temp-file "gdocs-images-" t)))
+    (gdocs-test--image-file "a.png" 160 80 directory)
+    (dolist (case '(("[[file:b.png][file:a.png]]\n" . "links to file:b.png; an image can link only to an http, https, mailto or ftp address, never to a local file")
+                    ("[[Some heading][file:a.png]]\n" . "never to a local file")
+                    ("[[id:1234][file:a.png]]\n" . "never to a local file")
+                    ("[[https://example.com/a b][file:a.png]]\n" . "percent-encode them")
+                    ("See [[https://example.com][file:a.png]]\n" . "shares its line with text; put it on a line of its own to insert the image, or give it a description that is text")
+                    ("- [[https://example.com][file:a.png]]\n" . "in a list, table")
+                    ("| [[https://example.com][file:a.png]] |\n" . "in a list, table")
+                    ("[[https://example.com][file:missing.png]]\n" . "does not exist")))
+      (let ((err (should-error (gdocs--local-image-links (car case) directory)
+                               :type 'user-error)))
+        (should (string-search (cdr case) (error-message-string err)))))))
+
+(ert-deftest gdocs-test-uploaded-linked-image-is-created-with-its-link ()
+  "A new image that links is created, then linked, in the same save."
+  (let* ((state (gdocs--single-tab-state (gdocs-test--image-state "Before\nAfter\n")))
+         (uploads '(("/charts/a.png" :content-id "s-blob-v1-IMAGE-new"
+                     :pixel-width 160 :pixel-height 80)))
+         (local (concat "Before\n#+gdocs_inline_object: image new 120x60"
+                        " content-id=s-blob-v1-IMAGE-new link=https://example.com/dash\nAfter\n"))
+         (plan (plist-get (gdocs--tab-push-plan "d" state local uploads) :plan))
+         (entity (car (gdocs-test--commands-of plan "ae"))))
+    (should (equal (alist-get 's (car (gdocs-test--commands-of plan "is"))) "*\n"))
+    (should (equal (car (gdocs-test--commands-of plan "te"))
+                   `((ty . "te") (id . ,(alist-get 'id entity)) (spi . 8))))
+    (should (equal (gdocs-test--commands-of plan "as" "link")
+                   '(((ty . "as") (st . "link") (si . 8) (ei . 8)
+                      (sm (lnks_link (lnk_type . 0) (ulnk_url . "https://example.com/dash")))))))
+    (let ((look (seq-find (lambda (command) (and (eql (alist-get 'si command) 8)
+                                                 (eql (alist-get 'ei command) 8)))
+                          (gdocs-test--commands-of plan "as" "text"))))
+      (dolist (entry gdocs-test--link-look-sm)
+        (should (member entry (alist-get 'sm look)))))
+    (should (equal (nth 2 (car (plist-get (nth 1 (plist-get plan :expect)) :cells)))
+                   "https://example.com/dash"))))
+
+(ert-deftest gdocs-test-replaced-image-takes-the-new-link-and-its-look ()
+  "An image that replaces a linked one has the link and look of its own placeholder."
+  (let* ((state (gdocs--single-tab-state
+                 (gdocs-test--linked-image-state "Before\n*\n\nAfter\n"
+                                                 '(("kix.a" "s-blob-v1-IMAGE-a" 8))
+                                                 '((8 "https://example.com/dash")))))
+         (uploads '(("/c/a.png" :content-id "s-blob-v1-IMAGE-new" :pixel-width 160 :pixel-height 80)))
+         (remote (cdar (gdocs--remote-tab-bodies state "d"))))
+    (cl-flet ((final-text-style (link)
+                (let* ((local (replace-regexp-in-string
+                               "^#\\+gdocs_inline_object:.*$"
+                               (concat "#+gdocs_inline_object: image new 120x60"
+                                       " content-id=s-blob-v1-IMAGE-new" link)
+                               remote t t))
+                       (plan (plist-get (gdocs--tab-push-plan "d" state local uploads) :plan)))
+                  (should (equal (plist-get plan :removed-ids) '("kix.a")))
+                  (alist-get 'sm (car (last (gdocs-test--commands-of plan "as" "text")))))))
+      (let ((style (final-text-style " link=https://example.com/new")))
+        (dolist (entry gdocs-test--link-look-sm)
+          (should (member entry style))))
+      (let ((style (final-text-style "")))
+        (should (member '(ts_fgc2_i . t) style))
+        (should (member '(ts_un_i . t) style))
+        (should-not (assq 'ts_fgc2 style))))
+    ;; A new size copies the image, with its link.
+    (let ((plan (plist-get (gdocs--tab-push-plan "d" state (string-replace "468x102" "234x51" remote))
+                           :plan)))
+      (should (equal (plist-get plan :removed-ids) '("kix.a")))
+      (should (equal (gdocs-test--commands-of plan "as" "link")
+                     '(((ty . "as") (st . "link") (si . 8) (ei . 8)
+                        (sm (lnks_link (lnk_type . 0) (ulnk_url . "https://example.com/dash"))))))))))
+
+(ert-deftest gdocs-test-push-uploads-a-linked-image ()
+  "A push uploads a linked image, inserts it, links it and verifies the link."
+  (let ((file (gdocs-test--image-file "chart.png" 160 80)))
+    (gdocs-test--with-image-push
+        (format "Before\n[[https://example.com/dash][file:%s]]\nAfter\n" file)
+      (gdocs-push-remotely "d")
+      (should-not warnings)
+      (should (length= saves 1))
+      (should (member '((ty . "as") (st . "link") (si . 8) (ei . 8)
+                        (sm (lnks_link (lnk_type . 0) (ulnk_url . "https://example.com/dash"))))
+                      (car saves)))
+      (should (equal (org-entry-get (point-min) "GDOC_REVISION") "18"))
+      (should (equal pulls '(("d"))))
+      (should-not gdocs--sync-mutex))))
+
+(ert-deftest gdocs-test-push-keeps-links-a-stale-buffer-does-not-show ()
+  "A buffer that may predate image links cannot remove them; one that shows them can."
+  (let ((linked (gdocs-test--linked-image-state "Before\n*\nAfter\n"
+                                                '(("kix.a" "s-blob-v1-IMAGE-a" 8))
+                                                '((8 "https://example.com/dash"))))
+        (unlinked "#+gdocs_inline_object: image kix.a 468x102 content-id=s-blob-v1-IMAGE-a\n"))
+    ;; Pulled before links were shown: the placeholder has no link=.
+    (gdocs-test--with-image-push (concat "Before\n" unlinked "After!\n")
+      (setq state linked)
+      (gdocs-push-remotely "d")
+      (should-not saves)
+      (should (string-match-p "remove the link of 1 image, such as kix.a, and this buffer may have been pulled before gdocs-mode showed image links; pull"
+                              (car warnings)))
+      (should-not gdocs--sync-mutex))
+    ;; A buffer that shows image links removes the link on purpose.
+    (gdocs-test--with-image-push (concat "Before\n" unlinked "After\n")
+      (setq state linked)
+      (org-entry-put (point-min) "GDOC_IMAGE_LINKS" "shown")
+      (gdocs-push-remotely "d")
+      (should (length= saves 1))
+      (should (member '((ty . "as") (st . "link") (si . 8) (ei . 8) (sm (lnks_link)))
+                      (car saves))))
+    ;; A buffer that shows the link can edit around it.
+    (gdocs-test--with-image-push
+        (concat "Before\n" gdocs-test--linked-image-line "\nAfter!\n")
+      (setq state linked)
+      (gdocs-push-remotely "d")
+      (should (length= saves 1))
+      (should-not (gdocs-test--commands-of (list :commands (car saves)) "as" "link")))))
+
+(ert-deftest gdocs-test-image-links-are-recorded-by-pull-and-push ()
+  "A pull or a push of a buffer that shows an image link records GDOC_IMAGE_LINKS."
+  (let ((linked (gdocs-test--linked-image-state "Before\n*\nAfter\n"
+                                                '(("kix.a" "s-blob-v1-IMAGE-a" 8))
+                                                '((8 "https://example.com/dash"))))
+        (unlinked (gdocs-test--image-state "Before\n*\nAfter\n" '(("kix.a" "s-blob-v1-IMAGE-a" 8)))))
+    (should (string-search ":GDOC_IMAGE_LINKS: shown\n"
+                           (cdr (gdocs--ot-decode-pipeline "d" "" linked))))
+    (should-not (string-search "GDOC_IMAGE_LINKS"
+                               (cdr (gdocs--ot-decode-pipeline "d" "" unlinked))))
+    ;; Each tab of a multi-tab document counts.
+    (should (equal (gdocs--remote-image-links
+                    (list :tabs (list (list :id "t.0" :ops (plist-get unlinked :ot-ops)
+                                            :ot-body "Before\n*\nAfter\n")
+                                      (list :id "t.1" :ops (plist-get linked :ot-ops)
+                                            :ot-body "Before\n*\nAfter\n"))))
+                   '(("kix.a" . "https://example.com/dash")))))
+  (with-temp-buffer
+    (org-mode)
+    (insert ":PROPERTIES:\n:GDOC_ID: d\n:END:\n")
+    (gdocs--finalize-push-props 3 "Text\n")
+    (should-not (org-entry-get (point-min) "GDOC_IMAGE_LINKS"))
+    (gdocs--finalize-push-props 4 (concat gdocs-test--linked-image-line "\n"))
+    (should (equal (org-entry-get (point-min) "GDOC_IMAGE_LINKS") "shown"))))
+
+(ert-deftest gdocs-test-non-surgical-plans-see-image-link-changes ()
+  "A plan that cannot write image links sees a changed link as a changed image."
+  (let ((object '(:kind :inline-object :entity-id "kix.a" :object-kind :image
+                        :content-id "c" :width 1 :height 1)))
+    (should (gdocs--capability-object-equal-p object (copy-sequence object)))
+    (should-not (gdocs--capability-object-equal-p
+                 object (append object '(:link "https://example.com"))))))
+
+(ert-deftest gdocs-test-publish-discloses-linked-images ()
+  "A publication sends a linked image as a link, and says so."
+  (should (member "an image link is published as a link; only gdocs-push-remotely uploads images"
+                  (gdocs-dm-lossy (gdocs-dm-from-org
+                                   "Intro\n[[https://example.com][file:/charts/a.png]]\n")))))
 
 ;;; Optional integration category
 

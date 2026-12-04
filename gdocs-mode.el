@@ -2489,48 +2489,49 @@ an unrelated URL."
     (error
      (list :action :invalid :reason "malformed link modifier"))))
 
-(defun gdocs--decode-links (ops body-len)
+(defun gdocs--decode-links (ops body-len &optional quiet)
   "Build a vector of length BODY-LEN containing link destinations.
 
 `as st=\"link\"' ranges use the same one-based, inclusive positions as
 text-style ranges.  Operations are applied in stream order, so a later
 explicit unset removes a previously decoded link.  Invalid ranges or link
-modifiers are ignored with a warning; in particular, a bad operation never
-gets to reuse the URL from a neighboring range."
+modifiers are ignored with a warning, or silently when QUIET is non-nil;
+in particular, a bad operation never gets to reuse the URL from a
+neighboring range."
   (let ((vec (make-vector body-len nil)))
-    (dolist (op ops)
-      (condition-case _err
-          (when (and (listp op)
-                     (equal (alist-get 'ty op) "as")
-                     (equal (alist-get 'st op) "link"))
-            (let* ((si (alist-get 'si op))
-                   (ei (alist-get 'ei op))
-                   (action (gdocs--link-sm-action (alist-get 'sm op nil)))
-                   (kind (plist-get action :action)))
-              (cond
-               ;; The annotation envelopes Google emits around saved ranges
-               ;; (e.g. a link-clear op whose ei is one past the body) are
-               ;; bookkeeping, not malformed data: skip them silently.
-               ((and (gdocs--capability-annotation-op-empty-p
-                      (alist-get 'sm op nil))
-                     (>= ei (1- body-len)))
-                nil)
-               ((not (and (integerp si) (integerp ei)
-                          (<= 1 si) (<= si ei) (<= ei body-len)))
-                (gdocs-log 'warn
-                           "Ignoring malformed Google Docs link range %S..%S"
-                           si ei))
-               ((eq kind :invalid)
-                (gdocs-log
-                 'warn
-                 "Ignoring malformed Google Docs link op at %d..%d: %s"
-                 si ei (or (plist-get action :reason) "unknown modifier")))
-               (t
-                (let ((url (and (eq kind :set) (plist-get action :url))))
-                  (cl-loop for i from si to ei
-                           do (aset vec (1- i) url)))))))
-        (error
-         (gdocs-log 'warn "Ignoring malformed Google Docs link operation"))))
+    (cl-flet ((report (format-string &rest args)
+                (unless quiet
+                  (apply #'gdocs-log 'warn format-string args))))
+      (dolist (op ops)
+        (condition-case _err
+            (when (and (listp op)
+                       (equal (alist-get 'ty op) "as")
+                       (equal (alist-get 'st op) "link"))
+              (let* ((si (alist-get 'si op))
+                     (ei (alist-get 'ei op))
+                     (action (gdocs--link-sm-action (alist-get 'sm op nil)))
+                     (kind (plist-get action :action)))
+                (cond
+                 ;; The annotation envelopes Google emits around saved ranges
+                 ;; (e.g. a link-clear op whose ei is one past the body) are
+                 ;; bookkeeping, not malformed data: skip them silently.
+                 ((and (gdocs--capability-annotation-op-empty-p
+                        (alist-get 'sm op nil))
+                       (>= ei (1- body-len)))
+                  nil)
+                 ((not (and (integerp si) (integerp ei)
+                            (<= 1 si) (<= si ei) (<= ei body-len)))
+                  (report "Ignoring malformed Google Docs link range %S..%S"
+                          si ei))
+                 ((eq kind :invalid)
+                  (report "Ignoring malformed Google Docs link op at %d..%d: %s"
+                          si ei (or (plist-get action :reason) "unknown modifier")))
+                 (t
+                  (let ((url (and (eq kind :set) (plist-get action :url))))
+                    (cl-loop for i from si to ei
+                             do (aset vec (1- i) url)))))))
+          (error
+           (report "Ignoring malformed Google Docs link operation")))))
     vec))
 
 (defun gdocs--decode-para-attrs (ops)
@@ -4186,14 +4187,41 @@ report. Inline image reports are produced by
               reports)))
     (nreverse reports)))
 
-(defun gdocs--decode-capability-analysis (ops body)
-  "Decode inline objects and return the complete capability analysis."
+(defun gdocs--image-object-link (object links)
+  "Return the link of decoded image OBJECT that its placeholder shows, or nil.
+LINKS is the link vector of OBJECT's tab, see `gdocs--decode-links'.
+The Docs editor links an image as it links text: the link style is on
+the image's placeholder character, `*', at OBJECT's `:ot-position'.
+A link the placeholder cannot show, see `gdocs--image-link-shown-p',
+is not returned: the image keeps it in Google Docs."
+  (let* ((position (plist-get object :ot-position))
+         (url (and (gdocs--inline-object-is-image-p object)
+                   (integerp position)
+                   (<= 1 position (length links))
+                   (aref links (1- position)))))
+    (and (gdocs--image-link-shown-p url) url)))
+
+(defun gdocs--decode-capability-analysis (ops body &optional link-vec)
+  "Decode inline objects and return the complete capability analysis.
+An image whose placeholder has a link gets it as `:link' when Org can
+show it, see `gdocs--image-object-link'.  LINK-VEC is the link vector
+of BODY, see `gdocs--decode-links'; it is decoded when nil."
   (let* ((inline (gdocs--decode-inline-objects ops body))
+         (links (or link-vec (gdocs--decode-links ops (length (or body "")) t)))
+         (vector (copy-sequence (plist-get inline :object-vector)))
+         (objects
+          (mapcar (lambda (object)
+                    (if-let* ((url (gdocs--image-object-link object links)))
+                        (let ((linked (plist-put (copy-sequence object) :link url)))
+                          (aset vector (1- (plist-get object :ot-position)) linked)
+                          linked)
+                      object))
+                  (plist-get inline :objects)))
          (reports (gdocs--capability-merge
                    (gdocs--scan-unsupported-capabilities ops body)
                    (plist-get inline :unsupported))))
-    (list :objects (plist-get inline :objects)
-          :object-vector (plist-get inline :object-vector)
+    (list :objects objects
+          :object-vector vector
           :unsupported reports)))
 
 (defun gdocs--decode-doco-anchors (ops)
@@ -4401,8 +4429,9 @@ text without inline markup."
 (defun gdocs--build-para (pa lb ta runs list-defs)
   "Assemble one paragraph plist from attrs.
 A plain paragraph holding only an image is a standalone object, as its
-Org view `#+gdocs_inline_object:' is.  A chip, or an image in a list item
-or heading, stays inline in its paragraph."
+Org view `#+gdocs_inline_object:' is, and has the image's link, if any.
+A chip, or an image in a list item or heading, stays inline in its
+paragraph."
   (let* ((paragraph-kind (gdocs--paragraph-kind pa lb))
          (inline-object (and (length= runs 1)
                              (eq paragraph-kind :para)
@@ -4417,7 +4446,7 @@ or heading, stays inline in its paragraph."
          (glyph (and lb (gdocs--list-glyph-kind list-defs list-id nest)))
          (out (list :kind kind :runs runs)))
     (when inline-object
-      (dolist (key '(:entity-id :object-kind :content-id :width :height
+      (dolist (key '(:entity-id :object-kind :content-id :width :height :link
                                 :label :title :ymd :chip-value :definition :ot-position))
         (when (plist-member inline-object key)
           (setq out (plist-put out key (plist-get inline-object key))))))
@@ -4519,7 +4548,7 @@ REVISION, DOC-ID and TITLE are stored as metadata."
          (list-bindings (gdocs--decode-list-bindings ops))
          (table-attrs (gdocs--decode-table-attrs ops))
          (list-defs (gdocs--decode-list-defs ops))
-         (inline-analysis (gdocs--decode-capability-analysis ops body))
+         (inline-analysis (gdocs--decode-capability-analysis ops body link-vec))
          (inline-object-vec (plist-get inline-analysis :object-vector))
          (paragraphs nil)
          (i 0))
@@ -4736,11 +4765,24 @@ parse against these characters, such as the `]' that closes a link.")
           (match-string 1 printed)
         printed))))
 
+(defun gdocs--image-link-shown-p (url)
+  "Return non-nil when an image placeholder can show link URL.
+The placeholder's fields are separated by blanks, and an embedded one
+ends at `@@', so URL must be a nonempty string without blanks, control
+characters or `@@', and must not end with `@'.  An image whose link
+Org cannot show keeps it in Google Docs, but its placeholder does not
+show it, and a push that would change it is refused, see
+`gdocs--check-image-links'."
+  (and (gdocs--valid-inline-object-id-p url)
+       (not (string-search "@@" url))
+       (not (string-suffix-p "@" url))))
+
 (defun gdocs--inline-object-spec (object)
   "Return the unambiguous, remote-marked Org payload for OBJECT.
 
 Images use the stable syntax `image ENTITY WIDTHxHEIGHT
-content-id=CONTENT'.  Chips render as Org chip links instead; see
+content-id=CONTENT', followed by ` link=URL' when the image links to
+URL.  Chips render as Org chip links instead; see
 `gdocs--chip-org-link'."
   (unless (and (listp object)
                (eq (plist-get object :kind) :inline-object)
@@ -4752,11 +4794,16 @@ content-id=CONTENT'.  Chips render as Org chip links instead; see
   (unless (gdocs--valid-inline-object-id-p
            (plist-get object :content-id))
     (user-error "gdocs: invalid inline-object marker metadata"))
-  (format "image %s %sx%s content-id=%s"
-          (plist-get object :entity-id)
-          (gdocs--inline-object-number (plist-get object :width))
-          (gdocs--inline-object-number (plist-get object :height))
-          (plist-get object :content-id)))
+  (unless (or (null (plist-get object :link))
+              (gdocs--image-link-shown-p (plist-get object :link)))
+    (user-error "gdocs: invalid inline-object marker metadata"))
+  (concat (format "image %s %sx%s content-id=%s"
+                  (plist-get object :entity-id)
+                  (gdocs--inline-object-number (plist-get object :width))
+                  (gdocs--inline-object-number (plist-get object :height))
+                  (plist-get object :content-id))
+          (and (plist-get object :link)
+               (format " link=%s" (plist-get object :link)))))
 
 (defun gdocs--render-inline-object (object &optional embedded)
   "Render OBJECT as an explicit remote-object placeholder.
@@ -5596,9 +5643,11 @@ final text, so it never appears inside a source block."
   "Parse the payload of a `gdocs_inline_object' Org placeholder.
 
 The stable image syntax is `image ENTITY WIDTHxHEIGHT
-content-id=CONTENT'.  The date/person payload forms (`date ENTITY
-LABEL', `person ENTITY LABEL') are still accepted for buffers pulled by
-older builds; current pulls render chips as Org chip links instead."
+content-id=CONTENT', optionally followed by `link=URL' for an image
+that links to URL; the parsed object then has URL as `:link'.  The
+date/person payload forms (`date ENTITY LABEL', `person ENTITY LABEL')
+are still accepted for buffers pulled by older builds; current pulls
+render chips as Org chip links instead."
   (let* ((valid-payload (and (stringp value)
                              (not (seq-some
                                    (lambda (char)
@@ -5617,9 +5666,15 @@ older builds; current pulls render chips as Org chip links instead."
                                (string-prefix-p "content-id=" content-field)
                                (substring content-field
                                           (length "content-id="))))
+              (link-field (nth 4 fields))
+              (link (and (stringp link-field)
+                         (string-prefix-p "link=" link-field)
+                         (substring link-field (length "link="))))
               (width-token nil)
               (height-token nil))
-         (when (and (= (length fields) 4)
+         (when (and (or (length= fields 4)
+                        (and (length= fields 5)
+                             (gdocs--image-link-shown-p link)))
                     (stringp (nth 1 fields))
                     (not (string-empty-p (nth 1 fields)))
                     (stringp dimensions)
@@ -5631,12 +5686,13 @@ older builds; current pulls render chips as Org chip links instead."
                       (gdocs--inline-object-dimension height-token)
                       (gdocs--valid-inline-object-id-p (nth 1 fields))
                       (gdocs--valid-inline-object-id-p content-id))
-             (list :kind :inline-object
-                   :entity-id (nth 1 fields)
-                   :object-kind :image
-                   :content-id content-id
-                   :width (gdocs--inline-object-dimension width-token)
-                   :height (gdocs--inline-object-dimension height-token))))))
+             (append (list :kind :inline-object
+                           :entity-id (nth 1 fields)
+                           :object-kind :image
+                           :content-id content-id
+                           :width (gdocs--inline-object-dimension width-token)
+                           :height (gdocs--inline-object-dimension height-token))
+                     (and link (list :link link)))))))
       ((or "date" "person")
        (when (and (>= (length fields) 3)
                   (gdocs--valid-inline-object-id-p (nth 1 fields)))
@@ -5828,7 +5884,13 @@ VISIBLE-FALLBACK preserves unsupported source as plain text."
                       "gdocs-inline-object"))
         (let ((object (and (not (gdocs--org-element-escaped-p el))
                            (gdocs--parse-inline-object-spec
-                            (plist-get props :value)))))
+                            ;; A table cell escapes the pipes of a link.
+                            (if table-cell
+                                (gdocs--unescape-org-table-markup (plist-get props :value))
+                              (plist-get props :value))))))
+          (when (and object inherited-link (gdocs--inline-object-is-image-p object))
+            (user-error "gdocs: Push refused: the image %s is in the description of the link [[%s]]; to link the image, write link=%s at the end of its placeholder instead"
+                        (plist-get object :entity-id) inherited-link inherited-link))
           (cond
            (object
             ;; Org attaches the whitespace after the closing `@@' to the
@@ -6532,7 +6594,7 @@ is intentionally excluded.  Nothing silently disappears."
                          ;; A push uploads the image, see
                          ;; `gdocs--local-image-links'; a publication cannot.
                          ((seq-some (lambda (node)
-                                      (and (gdocs--image-link-p node)
+                                      (and (gdocs--image-node-p node)
                                            (gdocs--image-link-alone-p node)))
                                     (org-element-contents el))
                           (list :kind :para :runs runs
@@ -7140,13 +7202,16 @@ would drop."
   "Return non-nil when runs R1 and R2 have equal visible content.
 
 Text, styles, links, and stable inline-object identity participate in the
-comparison; decoder-only inline-object metadata does not."
+comparison; decoder-only inline-object metadata does not.  An image's
+link is compared too, although it is not part of its identity: changing
+it restyles the image, see `gdocs--paragraph-cells'."
   (let ((o1 (plist-get r1 :inline-object))
         (o2 (plist-get r2 :inline-object)))
     (if (or o1 o2)
         (let ((identity1 (and o1 (gdocs--inline-object-identity o1)))
               (identity2 (and o2 (gdocs--inline-object-identity o2))))
-          (and identity1 identity2 (equal identity1 identity2)))
+          (and identity1 identity2 (equal identity1 identity2)
+               (equal (plist-get o1 :link) (plist-get o2 :link))))
       (and (equal (plist-get r1 :text) (plist-get r2 :text))
            (equal (sort (copy-sequence (plist-get r1 :styles))
                         :lessp #'string<)
@@ -7173,7 +7238,9 @@ comparison; decoder-only inline-object metadata does not."
                    ((eq (plist-get object :object-kind) :image)
                     (and (stringp (plist-get object :content-id))
                          (numberp (plist-get object :width))
-                         (numberp (plist-get object :height))))
+                         (numberp (plist-get object :height))
+                         (or (null (plist-get object :link))
+                             (stringp (plist-get object :link)))))
                    ((rassq (plist-get object :object-kind) gdocs--chip-entity-types)
                     (gdocs--valid-chip-label-p
                      (plist-get object :chip-value)))
@@ -7253,7 +7320,8 @@ an explicit `:cols' value must agree with that shape."
 Remote decoding stores a standalone object both in paragraph fields and as a
 single `:inline-object' run.  Org parsing stores it only in paragraph fields.
 Normalize those shapes to the run object, rejecting an inconsistent duplicate
-instead of allowing one representation to hide changed metadata."
+instead of allowing one representation to hide changed metadata, such as
+a different link."
   (when (eq (plist-get paragraph :kind) :inline-object)
     (let* ((runs (plist-get paragraph :runs))
            (run-object (and (= (length runs) 1)
@@ -7262,8 +7330,10 @@ instead of allowing one representation to hide changed metadata."
                                   paragraph)))
       (cond
        ((and run-object paragraph-object)
-        (if (equal (gdocs--inline-object-identity run-object)
-                   (gdocs--inline-object-identity paragraph-object))
+        (if (and (equal (gdocs--inline-object-identity run-object)
+                        (gdocs--inline-object-identity paragraph-object))
+                 (equal (plist-get run-object :link)
+                        (plist-get paragraph-object :link)))
             run-object
           :invalid-inline-object))
        (run-object run-object)
@@ -7606,7 +7676,8 @@ paragraph.  A table is one span from its opening to its closing marker."
   (mapcan
    (lambda (run)
      (if-let* ((object (plist-get run :inline-object)))
-         (list (list (gdocs--inline-marker-ot-char object) nil nil
+         (list (list (gdocs--inline-marker-ot-char object) nil
+                     (plist-get object :link)
                      (gdocs--inline-object-identity object)))
        (let ((styles (gdocs--style-key-set run))
              (link (plist-get run :link)))
@@ -7633,15 +7704,18 @@ a newline, then a closing marker.  Markers are structural cells."
 (defun gdocs--paragraph-cells (paragraph)
   "Return PARAGRAPH's characters as a vector of cells, or nil.
 A cell is (CHAR STYLES LINK OBJECT).  An inline object is one cell whose
-CHAR is its OT placeholder and OBJECT its stable identity.  A table's
-cells include its markers, see `gdocs--table-cells'.  Return nil when a
-standalone object has no usable identity."
+CHAR is its OT placeholder and OBJECT its stable identity; an image's
+LINK is its link, so a link added, changed or removed on an image is a
+restyle of its cell, not a new image.  A table's cells include its
+markers, see `gdocs--table-cells'.  Return nil when a standalone object
+has no usable identity."
   (pcase (plist-get paragraph :kind)
     (:table (vconcat (gdocs--table-cells paragraph)))
     (:inline-object
      (let ((object (gdocs--paragraph-inline-object-for-equality paragraph)))
        (unless (eq object :invalid-inline-object)
-         (vector (list (gdocs--inline-marker-ot-char object) nil nil
+         (vector (list (gdocs--inline-marker-ot-char object) nil
+                       (plist-get object :link)
                        (gdocs--inline-object-identity object))))))
     (_ (vconcat (gdocs--runs-cells (plist-get paragraph :runs))))))
 
@@ -8003,18 +8077,25 @@ CONTEXT is the plist `gdocs--tab-surgical-commands' builds."
                       (sm . ,(gdocs--link-sm (cdr attributes))))
                     commands))))
         ;; An object that replaces an object, such as a chip whose title
-        ;; changed, keeps the replaced object's character style.
+        ;; changed, keeps the replaced object's character style.  An image
+        ;; has the look of a link when it has one, see `gdocs--link-look'.
         (cl-loop with old = (cl-loop for k from offset below (+ offset deleted)
                                      when (nth 3 (aref cells k))
                                      collect (+ (plist-get entry :start) k))
                  for cell across inserted
                  for k from 0
                  when (and old (nth 3 cell))
-                 do (let ((source (aref text-styles (1- (pop old)))))
-                      (unless (equal source (aref styled k))
+                 do (let* ((source (aref text-styles (1- (pop old))))
+                           (target (cond ((not (eq (plist-get (nth 3 cell) :object-kind) :image))
+                                          source)
+                                         ((nth 2 cell) (gdocs--link-look-sm source))
+                                         ((gdocs--link-color-p (alist-get 'ts_fgc2 source))
+                                          (gdocs--link-unlook-sm source nil))
+                                         (t source))))
+                      (unless (equal target (aref styled k))
                         (push `((ty . "as") (st . "text")
                                 (si . ,(+ position k)) (ei . ,(+ position k))
-                                (sm . ,(gdocs--copied-sm (aref styled k) source)))
+                                (sm . ,(gdocs--copied-sm (aref styled k) target)))
                               commands))))))
     (nreverse commands)))
 
@@ -9146,6 +9227,75 @@ They are left behind when a placeholder is deleted without its entity."
                        (not (gethash (alist-get 'id op) attached)))
              collect (cons (alist-get 'id op) (alist-get 'et op)))))
 
+(defun gdocs--image-link-target-p (url)
+  "Return non-nil when an image may link to URL.
+URL is an address with a scheme of two letters or more, other than
+`file', or a link inside the document, `#heading=…' or `#bookmark=…'.
+Google Docs reads an address without a scheme as a web address, and a
+drive letter such as `C:' as a scheme, so neither can name a local
+file there; they are refused like `file:' addresses."
+  (and (stringp url)
+       (or (string-prefix-p "#" url)
+           (and (string-match "\\`\\([A-Za-z][A-Za-z0-9+.-]+\\):" url)
+                (not (string-equal-ignore-case (match-string 1 url) "file"))))))
+
+(defun gdocs--image-cell-p (cell)
+  "Return non-nil when CELL holds an image, see `gdocs--paragraph-cells'."
+  (eq (plist-get (nth 3 cell) :object-kind) :image))
+
+(defun gdocs--check-image-links (edits table context)
+  "Refuse EDITS that would give an image a link it cannot safely have.
+TABLE locates the decoded paragraphs, and CONTEXT is the plist
+`gdocs--tab-surgical-commands' builds.  Every link that an edit sets on
+an image, new or existing, must be one `gdocs--image-link-target-p'
+accepts, so a push never sends a link to a local file.  An edit that
+changes the link of an image whose remote link its placeholder could
+not show, see `gdocs--image-link-shown-p', is refused too, as is one
+that replaces such an image with another, such as a new size: either
+would drop a link that Org never showed."
+  (cl-flet ((check (url)
+              (when (and url (not (gdocs--image-link-target-p url)))
+                (user-error "gdocs: Push refused: an image would link to %s, which is not a web address; an image can link to an address such as https://…, mailto:… or #heading=…, never to a local file"
+                            url)))
+            (check-hidden (entry k shown)
+              (let ((remote (gdocs--sm-link-url
+                             (gdocs--style-at context :link (+ (plist-get entry :start) k)))))
+                (unless (equal remote shown)
+                  (user-error "gdocs: Push refused: the image %s links to %S, which its placeholder cannot show; change it in Google Docs"
+                              (plist-get (nth 3 (aref (plist-get entry :cells) k)) :entity-id)
+                              remote)))))
+    (dolist (edit edits)
+      (cond
+       ((plist-member edit :length)
+        (let* ((entry (aref table (plist-get edit :index)))
+               (cells (plist-get entry :cells))
+               (from (cdr (plist-get edit :from)))
+               (to (cdr (plist-get edit :to))))
+          (unless (equal from to)
+            (cl-loop for k from (plist-get edit :offset) repeat (plist-get edit :length)
+                     for cell = (and (< -1 k (length cells)) (aref cells k))
+                     when (and cell (gdocs--image-cell-p cell))
+                     do (check-hidden entry k from)
+                     (check to)))))
+       ((plist-member edit :insert)
+        (let* ((inserted (plist-get edit :insert))
+               (entry (aref table (plist-get edit :index)))
+               (cells (plist-get entry :cells)))
+          (cl-loop for cell across inserted
+                   when (gdocs--image-cell-p cell)
+                   do (check (nth 2 cell)))
+          (when (seq-some #'gdocs--image-cell-p inserted)
+            (cl-loop for k from (plist-get edit :offset)
+                     repeat (or (plist-get edit :delete) 0)
+                     for cell = (and (< -1 k (length cells)) (aref cells k))
+                     when (and cell (gdocs--image-cell-p cell))
+                     do (check-hidden entry k (nth 2 cell))))))
+       ((plist-member edit :add)
+        (dolist (item (plist-get edit :add))
+          (dolist (cell (append (plist-get item :cells) nil))
+            (when (gdocs--image-cell-p cell)
+              (check (nth 2 cell))))))))))
+
 (defun gdocs--tab-surgical-commands (edits table ops body &optional raw list-map entities)
   "Return the in-place plan for EDITS located through TABLE.
 OPS and BODY are the tab's operations and OT body, RAW its decoded
@@ -9167,6 +9317,7 @@ save.  Entities left without an attachment are deleted, see
                         :row (gdocs--ot-style-vector ops size "row")
                         :cell (gdocs--ot-style-vector ops size "cell")
                         :ops ops))
+         (_ (gdocs--check-image-links edits table context))
          (through-end (seq-find (lambda (edit)
                                   (and (plist-member edit :remove)
                                        (>= (plist-get edit :remove) (length table))))
@@ -10480,6 +10631,10 @@ existing Title/Subtitle behavior."
                   hash
                   (gdocs--now-iso))
                  (when tabs (format ":GDOC_TABS: %d\n" (length tabs)))
+                 ;; See `gdocs--stale-image-links-refusal'.
+                 (when (gdocs--remote-image-links
+                        (if tabs state (list :ot-ops ops :ot-body ot-body)))
+                   ":GDOC_IMAGE_LINKS: shown\n")
                  (when (length> capability-summary 0)
                    (format ":GDOC_UNSUPPORTED: %s\n"
                            capability-summary))
@@ -11709,8 +11864,8 @@ parsed marker nodes are reported as invalid."
   "Return non-nil when local and remote inline objects are unchanged.
 
 The stable entity ID is the primary identity.  Once it matches, the object
-kind and the immutable payload must also match: images compare content ID
-and dimensions, chips compare their Google-supplied label.  Dimensions use
+kind and the immutable payload must also match: images compare content ID,
+dimensions and link, chips compare their Google-supplied label.  Dimensions use
 the exact numeric policy of `gdocs--inline-object-canonical-value': numeric
 values are compared after conversion to double precision with no tolerance,
 and missing dimensions are not preserved.  OT position and decoder/source
@@ -11735,7 +11890,8 @@ metadata are ignored."
                     (gdocs--inline-object-dimension-equal-p
                      (plist-get a :width) (plist-get b :width))
                     (gdocs--inline-object-dimension-equal-p
-                     (plist-get a :height) (plist-get b :height))))
+                     (plist-get a :height) (plist-get b :height))
+                    (equal (plist-get a :link) (plist-get b :link))))
            ;; Chips carry a semantic value (calendar date or contact
            ;; name) instead of image metadata; display formatting is
            ;; deliberately not compared.
@@ -12744,6 +12900,13 @@ best-effort and proceeds without it."
 ;;; The push then writes each link as the placeholder of a new image, see
 ;;; `gdocs--body-with-images', and its in-place plan creates the image
 ;;; entity, see `gdocs--entity-creation'.
+;;;
+;;; A link whose description is an image file is an image that links to
+;;; the link's address: `[[https://example.com/dash][file:chart.png]]'.
+;;; The Docs editor links an image as it links text, with the link style
+;;; on the image's placeholder character and the look of a link on its
+;;; text style; the placeholder of such an image ends with `link=URL', see
+;;; `gdocs--inline-object-spec'.
 ;;; -------------------------------------------------------------------------
 
 (defconst gdocs--image-upload-url
@@ -12858,6 +13021,59 @@ image's, see `gdocs--image-file-regexp'."
        (let ((case-fold-search t))
          (string-match-p gdocs--image-file-regexp (org-element-property :path link)))))
 
+(defconst gdocs--image-link-types '("http" "https" "mailto" "ftp")
+  "Org link types an image may link to; their URL is TYPE:PATH.")
+
+(defun gdocs--linked-image-file (link)
+  "Return the image file that the description of Org LINK shows, or nil.
+The description is only a `file' link to an image, as in
+`[[https://example.com/dash][file:chart.png]]': Org's syntax for an
+image that links to an address.  Org reads such a description as text,
+not as a link, and its exporters turn it into the image; this follows
+`org-export-insert-image-links'."
+  (when (and (eq (org-element-type link) 'link)
+             (org-element-contents link))
+    (let ((description (org-element-interpret-data (org-element-contents link)))
+          (case-fold-search t))
+      (and (stringp description)
+           (string-match (format "\\`\\(?:%s\\)\\'" org-link-plain-re) description)
+           (equal (match-string 1 description) "file")
+           (let ((path (match-string 2 description)))
+             (and (string-match-p gdocs--image-file-regexp path) path))))))
+
+(defun gdocs--image-node-p (node)
+  "Return non-nil when Org NODE is an image link or a linked image.
+See `gdocs--image-link-p' and `gdocs--linked-image-file'.  A link inside
+the description of another link is part of that link, not an image."
+  (and (or (gdocs--image-link-p node) (gdocs--linked-image-file node))
+       (not (eq (org-element-type (org-element-property :parent node)) 'link))))
+
+(defun gdocs--image-node-text (node)
+  "Return Org image link NODE as written, to name it in a message."
+  (let ((description (and (org-element-contents node)
+                          (org-element-interpret-data (org-element-contents node)))))
+    (if description
+        (format "[[%s][%s]]" (org-element-property :raw-link node) description)
+      (format "[[%s]]" (org-element-property :raw-link node)))))
+
+(defun gdocs--linked-image-url (node)
+  "Return the address that linked image NODE links to.
+NODE is a link whose description shows an image, see
+`gdocs--linked-image-file'.  Its type must be one of
+`gdocs--image-link-types', and its address one that the image's
+placeholder can show, see `gdocs--image-link-shown-p'; otherwise the
+push is refused, since it would send a link to a local file or one that
+does not read back."
+  (let* ((type (org-element-property :type node))
+         (url (format "%s:%s" type (org-element-property :path node))))
+    (unless (member type gdocs--image-link-types)
+      (user-error "gdocs: Push refused: the image %s links to %s; an image can link only to an http, https, mailto or ftp address, never to a local file"
+                  (gdocs--image-node-text node) (org-element-property :raw-link node)))
+    (unless (gdocs--image-link-shown-p url)
+      (user-error "gdocs: Push refused: the link of the image %s has a blank, a control character or @@, which its placeholder cannot show; percent-encode them, such as %%20 for a space"
+                  (gdocs--image-node-text node)))
+    url))
+
 (defun gdocs--image-link-alone-p (link)
   "Return non-nil when image LINK is alone on its line of a paragraph.
 Only blanks are around it on the line, and the paragraph is not part of
@@ -12881,11 +13097,12 @@ of the document, so such a link is a standalone image."
 
 (defun gdocs--paragraph-first-image-link (paragraph)
   "Return the image link alone on the first line of Org PARAGRAPH, or nil.
-See `gdocs--image-link-alone-p'."
+It is an image link or a linked image, see `gdocs--image-node-p' and
+`gdocs--image-link-alone-p'."
   (let ((first (seq-find (lambda (node)
                            (not (and (stringp node) (string-match-p "\\`[ \t]*\\'" node))))
                          (org-element-contents paragraph))))
-    (and (gdocs--image-link-p first)
+    (and (gdocs--image-node-p first)
          (gdocs--image-link-alone-p first)
          first)))
 
@@ -12921,19 +13138,22 @@ the only attribute; anything else is refused."
   "Return the image links of Org BODY that a push uploads.
 An image link, see `gdocs--image-link-p', alone on its line of a
 paragraph outside lists, tables and blocks is a new image:
-`[[file:chart.png]]'.  `#+attr_gdocs: :width N' on the line above it
-sets the image's width in points.  A relative path is read from
-DIRECTORY.
+`[[file:chart.png]]'.  A link whose description is such an image is a
+new image that links to the link's address, see
+`gdocs--linked-image-file': `[[https://example.com/dash][file:chart.png]]'.
+`#+attr_gdocs: :width N' on the line above either sets the image's
+width in points.  A relative path is read from DIRECTORY.
 
 Each link is a plist: `:begin' and `:end' delimit its line in BODY,
 with the attribute lines above it but without the newline; `:file' is
-the image file; `:width' the width it asks for, or nil; `:tab' the
-`GDOC_TAB' of the nearest heading that has one; the other keys are
-from `gdocs--image-file-info'.
+the image file; `:url' the address the image links to, or nil; `:width'
+the width it asks for, or nil; `:tab' the `GDOC_TAB' of the nearest
+heading that has one; the other keys are from `gdocs--image-file-info'.
 
-An image link anywhere else, a file that cannot be uploaded, and
-`#+attr_gdocs' anywhere else are refused: the push would otherwise send
-a link to a local file, or drop the attribute."
+An image link anywhere else, a file that cannot be uploaded, an image
+that links to anything but a web address, see `gdocs--linked-image-url',
+and `#+attr_gdocs' anywhere else are refused: the push would otherwise
+send a link to a local file, or drop the attribute."
   (with-temp-buffer
     (let ((org-inhibit-startup t))
       (insert body))
@@ -12946,27 +13166,34 @@ a link to a local file, or drop the attribute."
                     (and (eq (org-element-type node) 'keyword)
                          (equal (upcase (org-element-property :key node)) "ATTR_GDOCS")))
             (push node attributed))
-          (when (gdocs--image-link-p node)
+          (when (gdocs--image-node-p node)
             (unless (gdocs--image-link-alone-p node)
               (let ((parent (org-element-property :parent node)))
                 (user-error
                  (if (and (eq (org-element-type parent) 'paragraph)
                           (memq (org-element-type (org-element-property :parent parent))
                                 '(section org-data)))
-                     "gdocs: Push refused: the image link [[%s]] shares its line with text; put it on a line of its own to insert the image, or give it a description to push a link"
-                   "gdocs: Push refused: the image link [[%s]] is in a list, table, heading or block; put it on a line of its own outside them to insert the image, or give it a description to push a link")
-                 (org-element-property :raw-link node))))
+                     "gdocs: Push refused: the image link %s shares its line with text; put it on a line of its own to insert the image, or %s to push a link"
+                   "gdocs: Push refused: the image link %s is in a list, table, heading or block; put it on a line of its own outside them to insert the image, or %s to push a link")
+                 (gdocs--image-node-text node)
+                 (if (gdocs--image-link-p node)
+                     "give it a description"
+                   "give it a description that is text"))))
             (let* ((paragraph (org-element-property :parent node))
                    (first (eq node (gdocs--paragraph-first-image-link paragraph)))
+                   (linked (gdocs--linked-image-file node))
+                   (url (and linked (gdocs--linked-image-url node)))
                    (line (save-excursion
                            (goto-char (org-element-property :begin node))
                            (cons (line-beginning-position) (line-end-position))))
-                   (file (expand-file-name (org-element-property :path node) directory)))
+                   (file (expand-file-name (or linked (org-element-property :path node))
+                                           directory)))
               (push (append (list :begin (1- (if first
                                                  (org-element-property :begin paragraph)
                                                (car line)))
                                   :end (1- (cdr line))
                                   :file file
+                                  :url url
                                   :width (and first
                                               (gdocs--image-link-width
                                                (org-element-property :attr_gdocs paragraph)))
@@ -13022,8 +13249,9 @@ LINKS are from `gdocs--local-image-links', UPLOADS map each linked file
 to its upload, see `gdocs--upload-images-async', and STATE is the fresh
 edit state.  A link becomes the placeholder of a new image,
 `#+gdocs_inline_object: image new WIDTHxHEIGHT content-id=CONTENT',
-which the push creates like a copied image; `gdocs--image-points' sizes
-it for the page of its tab."
+followed by ` link=URL' for an image that links to URL, which the push
+creates like a copied image; `gdocs--image-points' sizes it for the
+page of its tab."
   (let ((parts nil) (start 0))
     (dolist (link links)
       (let* ((upload (or (alist-get (plist-get link :file) uploads nil nil #'equal)
@@ -13032,9 +13260,10 @@ it for the page of its tab."
              (size (gdocs--image-points link upload (gdocs--link-text-width link state))))
         (push (substring body start (plist-get link :begin)) parts)
         (push (gdocs--render-inline-object
-               (list :kind :inline-object :entity-id "new" :object-kind :image
-                     :content-id (plist-get upload :content-id)
-                     :width (car size) :height (cdr size)))
+               (append (list :kind :inline-object :entity-id "new" :object-kind :image
+                             :content-id (plist-get upload :content-id)
+                             :width (car size) :height (cdr size))
+                       (and (plist-get link :url) (list :link (plist-get link :url)))))
               parts)
         (setq start (plist-get link :end))))
     (push (substring body start) parts)
@@ -14500,13 +14729,100 @@ instead and receives the same `(NEW-REV ERR)' callback shape."
        (funcall callback (and result (plist-get result :revision)) err))
      attempt)))
 
+(defun gdocs--remote-image-links (state)
+  "Return (ID . URL) for each image of edit STATE whose placeholder shows a link.
+STATE is a single-tab state or one with `:tabs'.  See
+`gdocs--image-object-link'."
+  (let (out)
+    (dolist (tab (or (plist-get state :tabs)
+                     (list (list :ops (plist-get state :ot-ops)
+                                 :ot-body (plist-get state :ot-body)))))
+      (let* ((body (or (plist-get tab :ot-body) ""))
+             (ops (plist-get tab :ops))
+             (links (gdocs--decode-links ops (length body) t)))
+        (dolist (object (plist-get (gdocs--decode-inline-objects ops body) :objects))
+          (when-let* ((url (gdocs--image-object-link object links)))
+            (push (cons (plist-get object :entity-id) url) out)))))
+    (nreverse out)))
+
+(defun gdocs--org-image-placeholders (text)
+  "Return the images that the placeholders of Org TEXT show, in order.
+Each is an object from `gdocs--parse-inline-object-spec', with `:link'
+when the placeholder ends with `link=URL'.  Escaped and malformed
+placeholders are left out."
+  (with-temp-buffer
+    (let ((org-inhibit-startup t))
+      (insert (or text "")))
+    (gdocs--org-scratch-mode)
+    (let (objects)
+      (org-element-map (org-element-parse-buffer) '(keyword export-snippet)
+        (lambda (element)
+          (let* ((value (org-element-property :value element))
+                 (object
+                  (pcase (org-element-type element)
+                    ('keyword
+                     (and (equal (downcase (org-element-property :key element))
+                                 "gdocs_inline_object")
+                          (gdocs--parse-inline-object-spec value)))
+                    (_
+                     (and (equal (downcase (format "%s" (or (org-element-property :backend element)
+                                                            (org-element-property :back-end element))))
+                                 "gdocs-inline-object")
+                          (not (gdocs--org-element-escaped-p element))
+                          (gdocs--parse-inline-object-spec
+                           (if (org-element-lineage element '(table-cell))
+                               (gdocs--unescape-org-table-markup value)
+                             value)))))))
+            (when (gdocs--inline-object-is-image-p object)
+              (push object objects)))))
+      (nreverse objects))))
+
+(defun gdocs--image-link-removals (state local-body)
+  "Return the ids of images that STATE links and LOCAL-BODY shows unlinked.
+An image of STATE whose placeholder shows a link, see
+`gdocs--remote-image-links', is in LOCAL-BODY under its entity id, with
+no `link=' at the end of its placeholder: a push removes its link."
+  (when-let* ((remote (gdocs--remote-image-links state)))
+    (let ((local (make-hash-table :test #'equal)))
+      (dolist (object (gdocs--org-image-placeholders local-body))
+        (puthash (plist-get object :entity-id) object local))
+      (cl-loop for (id . _url) in remote
+               for mine = (gethash id local)
+               when (and mine (null (plist-get mine :link)))
+               collect id))))
+
+(defun gdocs--image-links-shown-p (text)
+  "Return non-nil when an image placeholder of Org TEXT shows a link."
+  (seq-some (lambda (object) (plist-get object :link))
+            (gdocs--org-image-placeholders text)))
+
+(defun gdocs--stale-image-links-refusal (buffer state local-body)
+  "Return why LOCAL-BODY of BUFFER must not be pushed to STATE, or nil.
+A pull or push records `GDOC_IMAGE_LINKS' when the buffer shows the
+link of an image, see `gdocs--image-links-shown-p'.  A buffer without
+it may have been pulled before gdocs-mode showed image links: its
+placeholders show no link even for an image that has one.  Pushing it
+would remove those links, see `gdocs--image-link-removals', so the push
+waits for a pull.  STATE is the fresh edit state, at the revision of
+BUFFER."
+  (unless (with-current-buffer buffer
+            (gdocs--top-property-value "GDOC_IMAGE_LINKS"))
+    (when-let* ((ids (gdocs--image-link-removals state local-body)))
+      (format "refusing push: it would remove the link of %d image%s, such as %s, and this buffer may have been pulled before gdocs-mode showed image links; pull and make your edits again, then delete link=URL to remove a link"
+              (length ids) (if (cdr ids) "s" "") (car ids)))))
+
 (defun gdocs--finalize-push-props (new-rev local-body)
   "Write GDOC_REVISION / hash / synced-at on the current buffer.
-Caller must already be inside `with-current-buffer'."
+Caller must already be inside `with-current-buffer'.  When LOCAL-BODY
+shows the link of an image, `GDOC_IMAGE_LINKS' records that the buffer
+shows image links, see `gdocs--stale-image-links-refusal'."
   (let ((committed-hash (secure-hash 'sha256 local-body)))
     (gdocs--put-top-property "GDOC_REVISION" (format "%s" new-rev))
     (gdocs--put-top-property "GDOC_CONTENT_HASH" committed-hash)
     (gdocs--put-top-property "GDOC_SYNCED_AT" (gdocs--now-iso))
+    (when (and (not (gdocs--top-property-value "GDOC_IMAGE_LINKS"))
+               (gdocs--image-links-shown-p local-body))
+      (gdocs--put-top-property "GDOC_IMAGE_LINKS" "shown"))
     (gdocs--mark-synced committed-hash)))
 
 (defun gdocs--apply-in-place-region-result-async
@@ -15724,9 +16040,13 @@ Failures are logged as warnings.  Comment changes in the `* Comments'
 subtree, see `gdocs--local-comment-intents', and a new multi-tab
 `#+title:', see `gdocs--push-title-async', are sent first.  An Org link
 to a PNG or JPEG file alone on its line, `[[file:chart.png]]', is a new
-image: its file is checked before anything is sent and uploaded before
-the body is saved, see `gdocs--local-image-links' and
-`gdocs--push-with-images'.  A successful
+image, and a link whose description is one, such as
+`[[https://example.com][file:chart.png]]', a new image that links to
+the link's address: its file is checked before anything is sent and
+uploaded before the body is saved, see `gdocs--local-image-links' and
+`gdocs--push-with-images'.  Adding, changing or deleting `link=URL' at
+the end of an image's placeholder sets or removes its link in place,
+see `gdocs--paragraph-cells'.  A successful
 save or verified no-op updates GDOC_REVISION, GDOC_CONTENT_HASH, and
 GDOC_SYNCED_AT and marks the buffer
 synced.  After an ambiguous post-dispatch failure, refetch and compare the
@@ -15804,7 +16124,9 @@ Single GET on /edit gives both the edit state and the modelChunk we
 decode into the org view we diff against. Releases the sync mutex on
 completion or error.  LINKS are the image links of LOCAL-BODY, see
 `gdocs--local-image-links'; when there are any, the push uploads them
-first, see `gdocs--push-with-images'."
+first, see `gdocs--push-with-images'.  A push that would remove image
+links that BUF may never have shown is refused, see
+`gdocs--stale-image-links-refusal'."
   ;; Editor save sessions expire server-side within minutes of inactivity;
   ;; a sporadic push must start from a fresh session id or the /save is
   ;; rejected (400/err 3).
@@ -15823,7 +16145,8 @@ first, see `gdocs--push-with-images'."
        (unless done
          (let* ((remote-rev (and state (plist-get state :revision)))
                 (token (and state (plist-get state :token)))
-                (ouid (and state (plist-get state :ouid))))
+                (ouid (and state (plist-get state :ouid)))
+                (stale nil))
            (cond
             (err (funcall release err))
             ((null state) (funcall release "empty edit state"))
@@ -15835,6 +16158,13 @@ first, see `gdocs--push-with-images'."
              (funcall release "edit state could not be decoded: no model chunks"))
             ((not (and token ouid remote-rev))
              (funcall release "missing token/ouid/rev"))
+            ;; A stale revision is refused, and reported, by the push itself.
+            ((and (equal local-rev (format "%s" remote-rev))
+                  (buffer-live-p buf)
+                  (setq stale (condition-case sig
+                                  (gdocs--stale-image-links-refusal buf state local-body)
+                                (error (error-message-string sig)))))
+             (funcall release stale))
             (links
              (setq done t)
              (gdocs--push-with-images doc-id buf local-rev local-body state links owner))
